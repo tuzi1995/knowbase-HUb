@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from copy import deepcopy
 from unittest.mock import patch
 
 import pytest
@@ -29,18 +30,39 @@ class DeleteClient:
             'question': '测试问题',
             'answer': '测试答案',
             'review_status': 'modifying',
+            'kb_scope': 'formal',
+            'content_version': 1,
         }
         self.status_writes = []
+        self._defer_commit = False
 
-    def select(self, table, **kwargs):
-        assert table == 'knowledge_base_v1'
-        return Response([dict(self.row)])
+    def select_all(self, table, **kwargs):
+        if table == 'knowledge_base_v1':
+            return [dict(self.row)]
+        return []
 
-    def update(self, table, data, filters):
+    def update(self, table, data, filters, returning=False):
         assert table == 'knowledge_base_v1'
         self.status_writes.append(data['review_status'])
         self.row.update(data)
-        return Response()
+        return Response([dict(self.row)] if returning else [])
+
+    def insert(self, table, data, **kwargs):
+        return Response(status_code=500, text='insert failed')
+
+    def begin_kb_revision_transaction(self):
+        self._snapshot = deepcopy(self.row)
+        self._defer_commit = True
+
+    def commit_deferred_transaction(self):
+        self._defer_commit = False
+
+    def rollback_deferred_transaction(self):
+        self.row = self._snapshot
+        self._defer_commit = False
+
+    def close(self):
+        pass
 
 
 def test_delete_rolls_back_status_when_modification_insert_fails():
@@ -54,8 +76,7 @@ def test_delete_rolls_back_status_when_modification_insert_fails():
 
     assert status == 500
     assert response.get_json()['code'] == 'delete_modification_write_failed'
-    assert response.get_json()['rollback_failures'] == []
-    assert client.status_writes == ['deleting', 'modifying']
+    assert client.status_writes == ['deleting']
     assert client.row['review_status'] == 'modifying'
 
 
@@ -86,3 +107,29 @@ def test_recovery_selects_only_deleting_rows_without_delete_logs():
     assert records[0]['kb_id'] == 'KB-MISSING'
     assert records[0]['record_scope'] == 'formal'
 
+
+def test_delete_client_initialization_failure_returns_json_not_html():
+    original_testing = server.app.config.get('TESTING')
+    original_login_disabled = server.app.config.get('LOGIN_DISABLED')
+    server.app.config.update(TESTING=False, LOGIN_DISABLED=True)
+    try:
+        with patch.object(
+            server,
+            'get_supabase_client',
+            side_effect=RuntimeError('database client unavailable'),
+        ):
+            response = server.app.test_client().post(
+                '/api/kb/delete',
+                json={'ids': ['KB-DELETE-1']},
+            )
+    finally:
+        server.app.config.update(
+            TESTING=original_testing,
+            LOGIN_DISABLED=original_login_disabled,
+        )
+
+    assert response.status_code == 500
+    assert response.is_json
+    payload = response.get_json()
+    assert payload['success'] is False
+    assert payload['message'] == 'database client unavailable'

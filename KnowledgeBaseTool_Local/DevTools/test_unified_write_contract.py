@@ -1,5 +1,6 @@
 import io
 import json
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +22,8 @@ class _UpdateResponse:
 
 class _VersionedKnowledgeClient:
     def __init__(self):
+        self.modifications = []
+        self._defer_commit = False
         self.row = {
             'question_wiki_id': 'KB-VERSIONED',
             'question': '原问题',
@@ -48,6 +51,8 @@ class _VersionedKnowledgeClient:
 
     def select_all(self, table, order_by='id', **kwargs):
         if table == 'knowledge_base_modifications':
+            return list(self.modifications)
+        if table == 'release_migration_exit_switch':
             return []
         assert table == 'knowledge_base_v1'
         if order_by != 'question_wiki_id':
@@ -57,11 +62,31 @@ class _VersionedKnowledgeClient:
             'content_version': self.row['content_version'],
         }]
 
-    def update(self, table, data, filters):
+    def update(self, table, data, filters, returning=False):
         assert table == 'knowledge_base_v1'
         assert filters['content_version'] == 'eq.7'
         self.row.update(dict(data))
+        return _UpdateResponse([dict(self.row)] if returning else [])
+
+    def insert(self, table, data, **kwargs):
+        if table == 'knowledge_base_modifications':
+            rows = data if isinstance(data, list) else [data]
+            self.modifications.extend(dict(row) for row in rows)
         return _UpdateResponse()
+
+    def begin_kb_revision_transaction(self):
+        self._snapshot = (deepcopy(self.row), deepcopy(self.modifications))
+        self._defer_commit = True
+
+    def commit_deferred_transaction(self):
+        self._defer_commit = False
+
+    def rollback_deferred_transaction(self):
+        self.row, self.modifications = self._snapshot
+        self._defer_commit = False
+
+    def close(self):
+        pass
 
 
 class _UnreleasedKnowledgeClient(_VersionedKnowledgeClient):
@@ -89,7 +114,7 @@ class _UnreleasedKnowledgeClient(_VersionedKnowledgeClient):
         return _UpdateResponse(self._visible_rows(use_formal, filters))
 
     def select_all(self, table, use_formal=True, filters=None, **kwargs):
-        if table == 'knowledge_base_modifications':
+        if table in ('knowledge_base_modifications', 'release_migration_exit_switch'):
             return []
         assert table == 'knowledge_base_v1'
         return self._visible_rows(use_formal, filters)
@@ -111,8 +136,6 @@ def test_unified_update_saves_unreleased_formal_management_row(fallback, strict_
         'operation_id': 'unreleased-management-edit',
     }
     with patch.object(server, 'get_supabase_client', return_value=client), patch.object(
-        server, '_supabase_insert_drop_unknown_columns', return_value=_UpdateResponse()
-    ) as insert_log, patch.object(
         server, 'invalidate_relationships_for_source_change', return_value={}
     ), server.app.test_request_context('/api/kb/update', method='POST', json=payload):
         response = server.update_kb_item.__wrapped__()
@@ -123,7 +146,7 @@ def test_unified_update_saves_unreleased_formal_management_row(fallback, strict_
     assert result['content_version'] == 8
     assert len(client.writes) == 1
     assert json.loads(client.row['similar_questions']) == ['漂洗加脱水多久']
-    record = insert_log.call_args.args[2]
+    record = client.modifications[0]
     meta = record['change_meta']
     if isinstance(meta, str):
         meta = json.loads(meta)
@@ -233,7 +256,7 @@ def test_unified_update_ignores_product_separator_formatting():
         server,
         'get_all_valid_models',
         return_value=({'a20air': 'A20 Air', 'a30': 'A30'}, {'A20 Air', 'A30'}),
-    ), patch.object(server, '_supabase_insert_drop_unknown_columns') as insert_modification, (
+    ), (
         server.app.test_request_context('/api/kb/update', method='POST', json=payload)
     ):
         response = server.update_kb_item.__wrapped__()
@@ -243,7 +266,7 @@ def test_unified_update_ignores_product_separator_formatting():
     assert result['no_change'] is True
     assert result['content_version'] == 7
     assert client.row['product_name'] == 'A20 Air,A30'
-    insert_modification.assert_not_called()
+    assert client.modifications == []
 
 
 def test_atomic_update_reads_version_by_wiki_id_without_id_column():

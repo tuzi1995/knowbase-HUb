@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
@@ -63,7 +64,25 @@ class InMemoryKnowledgeClient:
                 {'library_type': 'current', 'question_wiki_id': 'KB-002', 'tag_id': 2},
             ],
             'knowledge_base_modifications': [],
+            'release_migration_exit_switch': [],
         }
+        for row in self.tables['knowledge_base_v1']:
+            row.update(kb_scope='formal', content_version=1)
+
+    def begin_kb_revision_transaction(self):
+        self._before_transaction = deepcopy(self.tables)
+        self._defer_commit = True
+
+    def commit_deferred_transaction(self):
+        self._defer_commit = False
+
+    def rollback_deferred_transaction(self):
+        if hasattr(self, '_before_transaction'):
+            self.tables = self._before_transaction
+        self._defer_commit = False
+
+    def close(self):
+        pass
 
     @staticmethod
     def _in_values(value):
@@ -85,7 +104,7 @@ class InMemoryKnowledgeClient:
                     return False
         return True
 
-    def select_all(self, table, filters=None, order_by='id', order_dir='asc', columns='*', page_size=1000):
+    def select_all(self, table, filters=None, order_by='id', order_dir='asc', columns='*', page_size=1000, use_formal=True):
         table_rows = self.tables.get(table, [])
         if order_by and any(order_by not in row for row in table_rows):
             raise Exception(f'Database Error: column "{order_by}" does not exist')
@@ -94,13 +113,14 @@ class InMemoryKnowledgeClient:
             rows.sort(key=lambda row: str(row.get(order_by) or ''), reverse=order_dir == 'desc')
         return rows
 
-    def update(self, table, data, filters):
-        matched = False
+    def update(self, table, data, filters, returning=False):
+        matched = []
         for row in self.tables.get(table, []):
             if self._matches(row, filters):
                 row.update(dict(data))
-                matched = True
-        return FakeResponse(200 if matched else 404, text='' if matched else 'not found')
+                matched.append(dict(row))
+        return FakeResponse(200 if matched else 404, data=matched if returning else [],
+                            text='' if matched else 'not found')
 
     def delete(self, table, filters):
         rows = self.tables.setdefault(table, [])
@@ -150,7 +170,7 @@ class KBBatchUpdateApiTests(unittest.TestCase):
         self.models_patch.stop()
         self.client_patch.stop()
 
-    def test_applies_list_set_and_tag_rules_without_auditing_tags(self):
+    def test_applies_list_set_and_tag_rules_with_shared_audit(self):
         response = self.client.post('/api/kb/batch-update', json={
             'table': 'knowledge_base_v1',
             'ids': ['KB-001', 'KB-002'],
@@ -197,10 +217,10 @@ class KBBatchUpdateApiTests(unittest.TestCase):
         operation_ids = {json.loads(item['change_meta'])['operation_id'] for item in modifications}
         self.assertEqual(len(operation_ids), 1)
         changed_fields = json.loads(modifications[0]['change_meta'])['changed_fields']
-        self.assertNotIn('kb_tags', changed_fields)
+        self.assertIn('kb_tags', changed_fields)
         self.assertIn('question_type', changed_fields)
 
-    def test_tag_only_batch_update_saves_tags_without_modification_record(self):
+    def test_tag_only_batch_update_is_versioned_and_audited(self):
         before_update_time = self.remote.tables['knowledge_base_v1'][0]['update_time']
         response = self.client.post('/api/kb/batch-update', json={
             'ids': ['KB-001'],
@@ -215,9 +235,11 @@ class KBBatchUpdateApiTests(unittest.TestCase):
         self.assertEqual(payload['skipped_ids'], [])
         self.assertTrue(payload['mod_log_ok'])
         modifications = self.remote.tables['knowledge_base_modifications']
-        self.assertEqual(modifications, [])
-        self.assertEqual(self.remote.tables['knowledge_base_v1'][0]['review_status'], 'unadjusted')
-        self.assertEqual(self.remote.tables['knowledge_base_v1'][0]['update_time'], before_update_time)
+        self.assertEqual(len(modifications), 1)
+        self.assertEqual(self.remote.tables['knowledge_base_v1'][0]['review_status'], 'modifying')
+        self.assertNotEqual(self.remote.tables['knowledge_base_v1'][0]['update_time'], before_update_time)
+        meta = json.loads(modifications[0]['change_meta'])
+        self.assertEqual(meta['changed_fields'], ['kb_tags'])
 
         tag_names = {row['id']: row['name'] for row in self.remote.tables['kb_tags']}
         saved_tags = {
@@ -226,6 +248,19 @@ class KBBatchUpdateApiTests(unittest.TestCase):
             if row['question_wiki_id'] == 'KB-001'
         }
         self.assertEqual(saved_tags, {'维护', '标签调整'})
+
+    def test_batch_operation_idempotency_does_not_duplicate_logs(self):
+        payload = {
+            'ids': ['KB-001'], 'operation_id': 'retryable-batch-edit',
+            'operations': [{'field': 'question_type', 'value': '售后'}],
+        }
+        first = self.client.post('/api/kb/batch-update', json=payload)
+        self.assertEqual(first.status_code, 200, first.get_data(as_text=True))
+        before_rows = json.dumps(self.remote.tables, ensure_ascii=False, sort_keys=True)
+        second = self.client.post('/api/kb/batch-update', json=payload)
+        self.assertEqual(second.status_code, 200, second.get_data(as_text=True))
+        self.assertTrue(second.get_json()['idempotent'])
+        self.assertEqual(json.dumps(self.remote.tables, ensure_ascii=False, sort_keys=True), before_rows)
 
     def test_skips_noop_and_rejects_unsupported_or_non_v1_writes(self):
         no_change = self.client.post('/api/kb/batch-update', json={

@@ -10,7 +10,7 @@
   
   <!-- 原有样式 -->
   <link rel="stylesheet" href="styles.css?v=68">
-  <link rel="stylesheet" href="extra_styles.css?v=122">
+  <link rel="stylesheet" href="extra_styles.css?v=124">
   <!-- 滚动性能优化 -->
   <link rel="stylesheet" href="scroll-performance.css?v=4">
   <!-- 加载状态提示样式 -->
@@ -2703,15 +2703,19 @@
       <div id="archiveView" class="d-none">
           <div class="kb-section">
             <div class="filter-section unified-filter-row">
-                <input type="text" id="archiveSearchQ" placeholder="按批次名称搜索" class="form-control w-220">
+                <input type="text" id="archiveSearchQ" placeholder="搜索批次名称 / 问题 / 答案 / 型号" aria-label="搜索归档批次名称、问题、答案或型号" class="form-control w-260">
                 <button onclick="loadArchives()" class="primary-btn">查询</button>
                 <button onclick="resetArchivesFilter()" class="action-btn">重置</button>
                 <button onclick="loadArchives()" class="action-btn">🔄 刷新</button>
-                <input type="text" id="archiveBatchName" placeholder="批次名称 (如 2024_Q1_版本)" class="form-control w-240">
+                <label style="display:inline-flex;align-items:center;gap:8px;margin:0;">
+                    <span>新建批次</span>
+                    <input type="text" id="archiveBatchName" aria-label="新建归档批次名称" placeholder="如 2024_Q1_版本" class="form-control w-220">
+                </label>
                 <button onclick="createArchiveBatch()" class="primary-btn">创建归档</button>
                 <span id="archiveStatus" class="text-muted"></span>
+                <span id="archiveSearchStatus" class="text-muted" aria-live="polite"></span>
             </div>
-            <div class="table-container min-h-200 mb-0">
+            <div id="archiveBatchTableContainer" class="table-container min-h-200 mb-0">
                 <table class="kb-table" id="archiveTable">
                     <thead>
                         <tr>
@@ -2727,6 +2731,31 @@
                         <tr><td colspan="6" class="empty-message">无数据</td></tr>
                     </tbody>
                 </table>
+            </div>
+            <div id="archiveSearchResultsContainer" class="table-container min-h-200 mb-0" hidden style="display:none;">
+                <table class="kb-table" id="archiveSearchResultsTable">
+                    <thead>
+                        <tr>
+                            <th style="width: 190px;">批次名称</th>
+                            <th style="width: 180px;">批次创建时间</th>
+                            <th style="width: 140px;">KB编号</th>
+                            <th style="width: 260px;">问题</th>
+                            <th style="width: 360px;">答案</th>
+                            <th style="width: 200px;">型号</th>
+                            <th style="width: 90px;">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="archiveSearchResultsBody">
+                        <tr><td colspan="7" class="empty-message">输入关键词后查询</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <div id="archiveSearchPagination" class="pagination-container" hidden style="display:none;">
+                <div class="pagination-left"><span id="archiveSearchPageInfo"></span></div>
+                <div class="pagination-right">
+                    <button type="button" id="archiveSearchPrevBtn" class="action-btn" onclick="changeArchiveSearchPage(-1)">上一页</button>
+                    <button type="button" id="archiveSearchNextBtn" class="action-btn" onclick="changeArchiveSearchPage(1)">下一页</button>
+                </div>
             </div>
           </div>
       </div>
@@ -3425,12 +3454,12 @@
                     <div class="kb-reference-head">
                         <div>
                             <div class="kb-reference-title">可引用知识建议</div>
-                            <div class="kb-reference-subtitle">系统仅推荐，需逐条确认；不会自动改写答案。</div>
                         </div>
                         <button type="button" id="kbReferenceRefreshBtn" class="action-btn btn-sm" onclick="kbRefreshReferenceCandidates()">刷新建议</button>
                     </div>
                     <div id="kbReferenceStatus" class="kb-reference-status">填写问题或答案后，系统会推荐可能相关的已有知识。</div>
                     <div id="kbReferenceCandidates" class="kb-reference-candidates"></div>
+                    <button type="button" id="kbReferenceToggleBtn" class="action-btn btn-sm kb-reference-toggle" aria-controls="kbReferenceCandidates" aria-expanded="false" onclick="kbToggleReferenceCandidates()" hidden>展开全部</button>
                 </section>
 
                 <!-- 产品（默认折叠，减少滚动负担） -->
@@ -3451,6 +3480,14 @@
                             <div id="kbEditProductRecognition" class="kb-product-recognition" aria-live="polite"></div>
                             <div class="kb-mapping-tags-panel">
                                 <div id="kbEditMappingTags" class="kb-preview-chip-row" aria-live="polite"></div>
+                                <label class="form-label mb-0" for="kbEditMappingCategorySelect">按映射分类选型号</label>
+                                <div class="kb-edit-mapping-picker">
+                                    <select id="kbEditMappingCategorySelect" class="modern-input" aria-describedby="kbEditMappingModelsPreview" onchange="previewKBEditMappingSelection()" disabled>
+                                        <option value="">正在加载映射分类…</option>
+                                    </select>
+                                    <button type="button" id="kbEditApplyMappingBtn" class="action-btn btn-sm" onclick="applyKBEditMappingSelection()" disabled>替换型号</button>
+                                </div>
+                                <small id="kbEditMappingModelsPreview" class="kb-edit-mapping-preview" aria-live="polite"></small>
                             </div>
                             <div id="productCheckboxes" class="product-checkbox-container custom-scrollbar">
                                 <small class="text-muted">加载型号列表中...</small>
@@ -4624,7 +4661,7 @@ G10 系列: G10S, G10S Pro"></textarea>
     </div>
 
     <script src="comparison_matrix.js?v=10"></script>
-<script src="app_v8.js?v=2026111901"></script>
+<script src="app_v8.js?v=2026112701"></script>
 
   <!-- Outside the scrolling filter row so the dropdown is never clipped. -->
   <div id="kbTagFilterDropdown" class="kb-tag-filter-dropdown" role="dialog" aria-labelledby="kbTagFilterTitle" hidden>

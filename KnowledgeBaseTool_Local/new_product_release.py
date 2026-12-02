@@ -934,7 +934,7 @@ class PostgresReleaseRepository:
             })
             if kb:
                 self._upsert_available(cur, "knowledge_base_v1", snapshot, ("question_wiki_id",))
-            self._insert_available(cur, "knowledge_base_modifications", {
+            self._insert_required_kb_modification(cur, {
                 "kb_id": record["kb_id"], "question_wiki_id": record["kb_id"],
                 "record_scope": "formal", "release_status": "released",
                 "change_type": record["change_type"], "modifier": record["modifier"],
@@ -968,7 +968,7 @@ class PostgresReleaseRepository:
             "release_status": "released", "content_version": kb["content_version"],
         })
         self._upsert_available(cur, "knowledge_base_v1", snapshot, ("question_wiki_id",))
-        self._insert_available(cur, "knowledge_base_modifications", {
+        self._insert_required_kb_modification(cur, {
             "kb_id": kb["kb_id"], "question_wiki_id": kb["kb_id"],
             "record_scope": "formal", "release_status": "released",
             "change_type": record["change_type"], "modifier": record["modifier"],
@@ -1105,6 +1105,28 @@ class PostgresReleaseRepository:
         columns = list(data)
         cur.execute(
             f'INSERT INTO public."{table}" ({",".join(chr(34)+c+chr(34) for c in columns)}) VALUES ({",".join(["%s"]*len(columns))})',
+            [data[column] for column in columns],
+        )
+
+    @classmethod
+    def _insert_required_kb_modification(cls, cur, payload):
+        """Never commit a release projection if its required KB audit is unavailable."""
+        table = "knowledge_base_modifications"
+        data = cls._available_payload(cur, table, payload)
+        required = {
+            "kb_id", "question_wiki_id", "record_scope", "change_type",
+            "modifier", "modification_time", "operation_id", "change_meta",
+        }
+        missing = sorted(required - set(data))
+        if missing:
+            raise RepositoryUnavailable(
+                "knowledge_base_modifications 缺少必需审计字段: " + ", ".join(missing)
+            )
+        columns = list(data)
+        cur.execute(
+            f'INSERT INTO public."{table}" '
+            f'({",".join(chr(34)+column+chr(34) for column in columns)}) '
+            f'VALUES ({",".join(["%s"] * len(columns))})',
             [data[column] for column in columns],
         )
 

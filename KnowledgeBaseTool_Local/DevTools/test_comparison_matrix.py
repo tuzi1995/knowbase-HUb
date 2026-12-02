@@ -28,10 +28,12 @@ class Knowledge:
         self.writes = []
         self.fail = set()
         self.race = False
+        self._defer_commit = False
 
     def select_all(self, table, filters=None, **kwargs):
         rows = {'link_previews': self.links, 'knowledge_base_v1': list(self.kbs.values()),
-                'knowledge_base_modifications': self.logs}[table]
+                'knowledge_base_modifications': self.logs,
+                'release_migration_exit_switch': []}[table]
         rows = deepcopy(rows)
         for key, value in (filters or {}).items():
             if key == 'and':
@@ -39,6 +41,10 @@ class Knowledge:
                 for part in parts:
                     name, op, expected = part.split('.', 2)
                     rows = [r for r in rows if str(r.get(name)) == expected]
+            elif str(value).startswith('in.('):
+                body = str(value)[4:-1]
+                expected_values = [part.strip().strip('"') for part in body.split(',') if part.strip()]
+                rows = [r for r in rows if str(r.get(key)) in expected_values]
             else:
                 expected = str(value).removeprefix('eq.')
                 rows = [r for r in rows if str(r.get(key)) == expected]
@@ -73,11 +79,27 @@ class Knowledge:
         self.writes.append((kb, deepcopy(data)))
         return response([row])
 
-    def insert_log(self, client, table, data):
+    def insert(self, table, data, **kwargs):
         assert table == 'knowledge_base_modifications'
-        item = dict(deepcopy(data), id=len(self.logs)+1)
-        self.logs.append(item)
-        return response([item])
+        records = data if isinstance(data, list) else [data]
+        for record in records:
+            item = dict(deepcopy(record), id=len(self.logs) + 1)
+            self.logs.append(item)
+        return response(records)
+
+    def begin_kb_revision_transaction(self):
+        self._snapshot = (deepcopy(self.kbs), deepcopy(self.logs), deepcopy(self.writes))
+        self._defer_commit = True
+
+    def commit_deferred_transaction(self):
+        self._defer_commit = False
+
+    def rollback_deferred_transaction(self):
+        self.kbs, self.logs, self.writes = self._snapshot
+        self._defer_commit = False
+
+    def close(self):
+        pass
 
 
 @pytest.fixture
@@ -85,7 +107,6 @@ def api(monkeypatch):
     main = Knowledge()
     monkeypatch.setattr(server, 'get_supabase_client', lambda: main)
     monkeypatch.setattr(server, 'parse_product_catalog', lambda: deepcopy(CATALOG))
-    monkeypatch.setattr(server, '_supabase_insert_drop_unknown_columns', main.insert_log)
     monkeypatch.setattr(server, 'invalidate_relationships_for_source_change', lambda *a, **kw: {})
     monkeypatch.setitem(server.app.config, 'LOGIN_DISABLED', True)
     monkeypatch.setitem(server.app.config, 'TESTING', True)

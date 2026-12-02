@@ -6738,13 +6738,17 @@ def _convert_array_fields_to_json(record_or_records):
     else:
         return convert_single(record_or_records)
 
-def _current_release_migration_batch_id(client):
+def _current_release_migration_batch_id(client, strict=False):
     """Return the batch currently authorized by the local release switch.
 
     Modification logging must remain usable when the additive release schema is
-    not installed yet, so lookup failures deliberately return an empty value.
+    not installed yet. Transactional callers distinguish a missing table from
+    a failed query, which can have aborted their transaction.
     """
     try:
+        table_exists = getattr(client, 'table_exists', None)
+        if callable(table_exists) and not table_exists('release_migration_exit_switch'):
+            return ''
         rows = client.select_all(
             'release_migration_exit_switch',
             filters={'switch_name': 'eq.new_product_release'},
@@ -6757,12 +6761,13 @@ def _current_release_migration_batch_id(client):
             batch_id = str(rows[0].get('migration_batch_id') or '').strip()
             return batch_id
     except Exception:
-        pass
+        if strict:
+            raise
     return ''
 
-def _prepare_modification_payload(client, payload):
+def _prepare_modification_payload(client, payload, strict=False):
     """Apply the durable release metadata at the modification write boundary."""
-    batch_id = _current_release_migration_batch_id(client)
+    batch_id = _current_release_migration_batch_id(client, strict=strict)
     rows = payload if isinstance(payload, list) else [payload]
     prepared = []
     for row in rows:
@@ -7480,10 +7485,11 @@ def _kb_batch_replace_tags(client, tags_by_id):
         return
 
     ids = list(tags_by_id)
-    client.delete('kb_item_tags', {
+    delete_response = client.delete('kb_item_tags', {
         'library_type': 'eq.current',
         'question_wiki_id': _postgrest_in_str(ids)
     })
+    _require_kb_write_response(delete_response, '清理旧标签关联')
 
     all_names = _kb_batch_normalize_list(
         [name for values in tags_by_id.values() for name in values],
@@ -7501,8 +7507,7 @@ def _kb_batch_replace_tags(client, tags_by_id):
     missing_names = [name for name in all_names if name.lower() not in tag_id_by_name]
     if missing_names:
         upsert_response = client.upsert('kb_tags', [{'name': name} for name in missing_names], on_conflict='name')
-        if upsert_response is not None and getattr(upsert_response, 'status_code', 500) >= 400:
-            raise RuntimeError(getattr(upsert_response, 'text', '新增标签失败'))
+        _require_kb_write_response(upsert_response, '新增标签')
         refreshed_rows = client.select_all('kb_tags', columns='id,name', page_size=1000) or []
         tag_id_by_name = {
             str(row.get('name') or '').strip().lower(): row.get('id')
@@ -7514,59 +7519,16 @@ def _kb_batch_replace_tags(client, tags_by_id):
     for wiki_id, names in tags_by_id.items():
         for name in names:
             tag_id = tag_id_by_name.get(name.lower())
-            if tag_id is not None:
-                mapping_rows.append({
-                    'library_type': 'current',
-                    'question_wiki_id': wiki_id,
-                    'tag_id': tag_id
-                })
+            if tag_id is None:
+                raise RuntimeError('未找到已保存的标签，取消本次保存。')
+            mapping_rows.append({
+                'library_type': 'current',
+                'question_wiki_id': wiki_id,
+                'tag_id': tag_id
+            })
     if mapping_rows:
-        response = client.insert('kb_item_tags', mapping_rows)
-        if response is not None and getattr(response, 'status_code', 500) >= 400:
-            raise RuntimeError(getattr(response, 'text', '保存标签关联失败'))
+        _require_kb_write_response(client.insert('kb_item_tags', mapping_rows), '保存标签关联')
 
-
-def _kb_batch_rollback_content_and_tags(client, before_rows, content_ids, tag_ids, operation_time):
-    """Best-effort compensation for a failed remote batch update.
-
-    Supabase/PostgREST does not expose a transaction spanning multiple HTTP
-    requests.  Restore only rows carrying this operation's timestamp so a
-    concurrent edit is not overwritten silently; tag mappings are restored
-    from the request snapshot and any failures are reported to the caller.
-    """
-    failures = []
-    for wiki_id in content_ids:
-        before = before_rows.get(wiki_id) or {}
-        rollback_data = {
-            field: before.get(field)
-            for field in _kb_all_fields_allowlist()
-            if field in before and field not in ('question_wiki_id', 'review_status', 'update_time', 'kb_tags')
-        }
-        rollback_data['review_status'] = before.get('review_status')
-        rollback_data['update_time'] = before.get('update_time')
-        try:
-            response = client.update(
-                'knowledge_base_v1',
-                rollback_data,
-                {
-                    'question_wiki_id': f'eq.{wiki_id}',
-                    'update_time': f'eq.{operation_time}',
-                },
-            )
-            if response is None or getattr(response, 'status_code', 500) >= 400:
-                failures.append(f'{wiki_id}:内容回滚失败')
-        except Exception as exc:
-            failures.append(f'{wiki_id}:内容回滚异常 {exc}')
-
-    if tag_ids:
-        try:
-            _kb_batch_replace_tags(
-                client,
-                {wiki_id: (before_rows.get(wiki_id) or {}).get('kb_tags') or [] for wiki_id in tag_ids},
-            )
-        except Exception as exc:
-            failures.append(f'标签回滚异常: {exc}')
-    return failures
 
 def _is_blank_cell_value(value):
     if value is None:
@@ -7671,7 +7633,7 @@ def _delete_link_previews_for_kb_ids(client, ids):
 
     return result
 
-def _delete_kb_items_physical(client, ids):
+def _delete_kb_items_physical(client, ids, strict_related=False):
     ids = [_normalize_kb_import_id(x) for x in (ids or []) if _normalize_kb_import_id(x)]
     ids = list(dict.fromkeys(ids))
     if not ids:
@@ -7704,7 +7666,10 @@ def _delete_kb_items_physical(client, ids):
                 }
             related[table] += len(batch_ids)
 
-        delete_resp = client.delete('knowledge_base_v1', {'question_wiki_id': id_filter})
+        delete_filters = {'question_wiki_id': id_filter}
+        if strict_related:
+            delete_filters.update(kb_scope='eq.formal', review_status='eq.deleting')
+        delete_resp = client.delete('knowledge_base_v1', delete_filters)
         if delete_resp is None or getattr(delete_resp, 'status_code', 500) >= 400:
             return {
                 'success': False,
@@ -7718,7 +7683,8 @@ def _delete_kb_items_physical(client, ids):
             page=1,
             page_size=len(batch_ids),
             filters={'question_wiki_id': id_filter},
-            columns='question_wiki_id'
+            columns='question_wiki_id',
+            **({'use_formal': False} if strict_related else {}),
         )
         if verify_resp is None or getattr(verify_resp, 'status_code', 500) >= 400:
             return {
@@ -7747,6 +7713,10 @@ def _delete_kb_items_physical(client, ids):
     related['link_previews_deleted'] = link_cleanup.get('deleted', 0)
     related['link_previews_updated'] = link_cleanup.get('updated', 0)
     warnings.extend(link_cleanup.get('warnings') or [])
+    if strict_related and warnings:
+        return {'success': False, 'count': len(deleted_ids), 'ids': deleted_ids,
+                'related': related, 'warnings': warnings,
+                'message': '待删除知识的关联数据清理失败：' + '；'.join(warnings)}
 
     return {
         'success': True,
@@ -8093,10 +8063,50 @@ def kb_reference_candidates():
         print(f'[ERROR] Failed to load KB reference candidates: {exc}')
         return jsonify({'success': False, 'message': '推荐知识读取失败'}), 500
 
+def _kb_revision_client_error(client):
+    if client is None:
+        return jsonify({'success': False, 'message': '本地主库未配置'}), 500
+    if not callable(getattr(client, 'begin_kb_revision_transaction', None)):
+        return jsonify({
+            'success': False, 'code': 'kb_transaction_unavailable',
+            'message': '当前数据库连接不支持一次性提交知识和修改记录，本次未写入。请配置 PostgreSQL 直连。',
+        }), 503
+    return None
+
+
+def _finish_kb_revision_write(client):
+    """Roll back on every early return/exception, including failed commits."""
+    if not callable(getattr(client, 'begin_kb_revision_transaction', None)):
+        return
+    try:
+        if getattr(client, '_defer_commit', False):
+            client.rollback_deferred_transaction()
+    finally:
+        close = getattr(client, 'close', None)
+        if callable(close):
+            close()
+
+
+def _require_kb_write_response(response, action):
+    if not 200 <= getattr(response, 'status_code', 500) < 300:
+        raise RuntimeError(f'{action}失败: {getattr(response, "text", "") or "数据库未确认写入"}')
+    return response
+
+
+def _write_kb_revision_logs(client, records):
+    # Unlike legacy import paths, do not strip audit fields and retry after a
+    # schema error. Fail the whole revision instead of saving a partial audit.
+    _convert_array_fields_to_json(records)
+    response = client.insert('knowledge_base_modifications', _prepare_modification_payload(client, records, strict=True))
+    _require_kb_write_response(response, '写入修改记录')
+
+
 @app.route('/api/kb/update', methods=['POST'])
 @login_required
 def update_kb_item():
-    raw_payload = request.get_json(silent=True) or {}
+    raw_payload = request.get_json(silent=True)
+    if not isinstance(raw_payload, dict):
+        return jsonify({'success': False, 'message': '请求数据格式无效'}), 400
     base_update_time = str(raw_payload.get('base_update_time') or '').strip()
     change_source = _resolve_kb_change_source(raw_payload)
     source_code = _resolve_kb_source_code(raw_payload, change_source)
@@ -8118,19 +8128,9 @@ def update_kb_item():
     if strict_version and base_version is None:
         return jsonify({'success': False, 'message': '严格写入必须提供 base_version'}), 400
     raw_confirmed_references = raw_payload.get('confirmed_references')
+    has_requested_tags = 'kb_tags' in raw_payload
+    raw_requested_tags = raw_payload.get('kb_tags')
     data = raw_payload
-    client = get_supabase_client()
-    if not client:
-        return jsonify({'success': False, 'message': '本地主库未配置'}), 500
-
-    try:
-        confirmed_references = _kb_confirmed_references(client, raw_confirmed_references)
-    except ValueError as exc:
-        return jsonify({'success': False, 'message': str(exc)}), 400
-    except Exception as exc:
-        print(f'[ERROR] Failed to verify confirmed KB references: {exc}')
-        return jsonify({'success': False, 'message': '引用知识校验失败'}), 500
-
     allow = _kb_all_fields_allowlist()
     data = {k: v for k, v in (data or {}).items() if k in allow}
 
@@ -8224,31 +8224,40 @@ def update_kb_item():
     if a_val is not None and not str(a_val).strip():
         return jsonify({'success': False, 'message': 'answer 不能为空'}), 400
     
+    client = None
     try:
-        # Idempotency guard for retried submits.  Query errors are ignored so
-        # installations that have not applied the additive migration retain
-        # the historical metadata-based behavior.
-        if kb_id and operation_id:
-            try:
-                existing_ops = client.select_all(
-                    'knowledge_base_modifications',
-                    filters={'and': f'(kb_id.eq.{kb_id},operation_id.eq.{operation_id})'},
-                    columns='id,kb_id,question_wiki_id,operation_id,committed_version',
-                    page_size=2,
-                ) or []
-                if existing_ops:
-                    return jsonify({
-                        'success': True,
-                        'idempotent': True,
-                        'question_wiki_id': kb_id,
-                        'operation_id': operation_id,
-                        'content_version': existing_ops[0].get('committed_version'),
-                    })
-            except Exception:
-                pass
+        client = get_supabase_client()
+        if (error := _kb_revision_client_error(client)) is not None:
+            return error
+        client.begin_kb_revision_transaction()
+        try:
+            confirmed_references = _kb_confirmed_references(client, raw_confirmed_references)
+        except ValueError as exc:
+            return jsonify({'success': False, 'message': str(exc)}), 400
+
+        # Cover retries of new rows too: their first request had no wiki ID.
+        op_filters = {'operation_id': f'eq.{operation_id}', 'record_scope': 'eq.formal'}
+        if kb_id:
+            op_filters['question_wiki_id'] = f'eq.{kb_id}'
+            op_filters['change_type'] = 'eq.edit'
+        else:
+            op_filters['change_type'] = 'eq.create'
+        existing_ops = client.select_all(
+            'knowledge_base_modifications', filters=op_filters,
+            columns='question_wiki_id,committed_version', page_size=2, use_formal=False,
+        )
+        if existing_ops:
+            return jsonify({
+                'success': True, 'idempotent': True, 'mod_log_ok': True,
+                'question_wiki_id': existing_ops[0]['question_wiki_id'],
+                'operation_id': operation_id,
+                'content_version': existing_ops[0].get('committed_version'),
+            })
         # Fetch current row before update so modification logs store a real "before" snapshot
         # (required for 修改记录详情对比; one extra SELECT per edit).
         before_row = None
+        before_tags = []
+        requested_tags = _kb_batch_normalize_list(raw_requested_tags, 'kb_tags') if has_requested_tags else None
         if kb_id:
             # Management edits include creating/modifying rows that do not yet
             # have a released matrix association. Read V1 directly, but retain
@@ -8258,7 +8267,7 @@ def update_kb_item():
                 _kb_cols = (
                     'question_wiki_id,question_type,question,answer,answer_type,if_bm25,'
                     'similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,'
-                    'link_type,link_url,update_time,product_category_name,product_name,content_version'
+                    'link_type,link_url,update_time,product_category_name,product_name,content_version,review_status'
                 )
                 before_resp = client.select(
                     'knowledge_base_v1',
@@ -8298,6 +8307,11 @@ def update_kb_item():
                     'success': False,
                     'message': f'未找到待编辑记录（question_wiki_id={kb_id}），已阻止保存以避免产生无效修改记录。'
                 }), 404
+
+            if before_row.get('review_status') == 'deleting':
+                return jsonify({'success': False, 'message': '这条知识正在删除，不能修改。'}), 409
+            if has_requested_tags:
+                before_tags = _kb_batch_fetch_tags_by_id(client, [kb_id]).get(kb_id, [])
 
             if base_update_time:
                 current_update_time = str(before_row.get('update_time') or '').strip()
@@ -8373,9 +8387,15 @@ def update_kb_item():
 
         after_row_for_diff = dict(before_row or {})
         after_row_for_diff.update(data or {})
+        if has_requested_tags:
+            after_row_for_diff['kb_tags'] = requested_tags
 
         before_obj = _snapshot_mod_fields(before_row) if before_row else None
         after_obj = _snapshot_mod_fields(after_row_for_diff)
+        if has_requested_tags:
+            before_obj = dict(before_obj or _snapshot_mod_fields(None))
+            before_obj['kb_tags'] = before_tags
+            after_obj['kb_tags'] = requested_tags
         changed_fields = _compute_mod_changed_fields(before_obj, after_obj) if kb_id else _compute_mod_changed_fields(None, after_obj)
 
         # No-op guard: editing existing row without any business-field change should not
@@ -8388,6 +8408,7 @@ def update_kb_item():
                 'content_version': before_row.get('content_version'),
                 'source_code': source_code,
                 'no_change': True,
+                'tags_saved': has_requested_tags,
                 'message': 'No changes detected',
                 'mod_log_ok': True,
                 'mod_log_error': ''
@@ -8427,121 +8448,42 @@ def update_kb_item():
         if 'review_status' in modification_record:
             del modification_record['review_status']
         
-        # Update/Insert into knowledge_base_v1
-        data['review_status'] = 'modifying' if kb_id else 'creating'
-        
-        # Ensure update_time is set
+        data['review_status'] = (
+            'creating' if not kb_id or before_row.get('review_status') == 'creating' else 'modifying'
+        )
         data['update_time'] = _now_iso_with_tz()
-
-        saved_id = None
-        committed_version = None
+        committed_version = (base_version + 1) if kb_id else 1
+        data['content_version'] = committed_version
+        modification_record['committed_version'] = committed_version
         if kb_id:
-            # Update existing
-            update_filters = {'question_wiki_id': kb_id, 'kb_scope': 'eq.formal'}
-            if base_version is not None:
-                update_filters['content_version'] = f'eq.{base_version}'
-                data['content_version'] = base_version + 1
-            if strict_version:
-                response = client.update('knowledge_base_v1', data, update_filters, returning=True)
-                if response is not None and response.status_code < 400 and not response.json():
-                    return jsonify({'success': False, 'conflict': True, 'message': '内容版本并发冲突，未写入 KB'}), 409
-            else:
-                response = client.update('knowledge_base_v1', data, update_filters)
             saved_id = kb_id
+            response = _require_kb_write_response(client.update('knowledge_base_v1', data, {
+                'question_wiki_id': f'eq.{kb_id}', 'kb_scope': 'eq.formal',
+                'content_version': f'eq.{base_version}',
+            }, returning=True), '保存知识')
+            if len(response.json() or []) != 1:
+                return jsonify({'success': False, 'conflict': True, 'message': '内容版本并发冲突，未写入知识。'}), 409
         else:
-            # Insert new
-            if 'question_wiki_id' in data and not data['question_wiki_id']:
-                del data['question_wiki_id'] 
-            
-            # Generate new ID
-            new_id = generate_kb_id(client)
-            data['question_wiki_id'] = new_id
-            saved_id = new_id
-            
-            # Update modification record with new ID
-            modification_record['kb_id'] = new_id
-            modification_record['question_wiki_id'] = new_id
-            
-            response = client.insert('knowledge_base_v1', data)
-
-        if response.status_code >= 400:
-             return jsonify({'success': False, 'message': f"Database error: {response.text}"}), 500
-
-        if base_version is not None:
-            committed_version = base_version + 1
-            # ``return=minimal`` hides PostgREST's affected-row count.  Read
-            # back the version so a race that matched zero rows is surfaced as
-            # a conflict instead of being reported as a successful overwrite.
-            try:
-                verify_rows = client.select_all(
-                    'knowledge_base_v1',
-                    filters={'question_wiki_id': f'eq.{saved_id}', 'kb_scope': 'eq.formal'},
-                    columns='question_wiki_id,content_version',
-                    order_by='question_wiki_id',
-                    page_size=1,
-                    use_formal=False,
-                ) or []
-                actual_version = int(verify_rows[0].get('content_version')) if verify_rows else None
-                if actual_version != committed_version:
-                    return jsonify({
-                        'success': False,
-                        'message': '提交期间内容版本发生变化，请重新拉取最新值。',
-                        'conflict': True,
-                        'current_version': actual_version,
-                        'base_version': base_version,
-                    }), 409
-            except (TypeError, ValueError, AttributeError):
-                # Legacy databases without the additive column are handled by
-                # the migration; do not turn a successful old write into a
-                # false-negative solely because the read-back is unavailable.
-                pass
-            modification_record['committed_version'] = committed_version
-
-        # Log Modification
-        # 改为同步插入，确保修改记录一定被保存
-        mod_log_ok = True
-        mod_log_error = ""
-        try:
-            mod_copy = dict(modification_record or {})
-            
-            # 转换数组字段为 JSON 字符串
-            _convert_array_fields_to_json(mod_copy)
-            
-            # 直接在主线程中插入，确保可靠性
-            insert_resp = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', mod_copy)
-            
-            # 检查插入是否真的成功
-            if insert_resp and hasattr(insert_resp, 'status_code'):
-                if insert_resp.status_code >= 400:
-                    # 插入失败
-                    mod_log_ok = False
-                    mod_log_error = f"Insert failed with status {insert_resp.status_code}: {insert_resp.text[:200]}"
-                    print(f"[ERROR] Failed to insert modification record: {mod_log_error}")
-                else:
-                    # 插入成功
-                    print(f"[INFO] Modification record inserted successfully: {mod_copy.get('kb_id')}")
-            elif insert_resp is None:
-                # 返回None说明参数错误
-                mod_log_ok = False
-                mod_log_error = "Insert function returned None (invalid parameters)"
-                print(f"[ERROR] Failed to insert modification record: {mod_log_error}")
-            else:
-                # 其他情况，假设成功
-                print(f"[INFO] Modification record inserted (no status code check): {mod_copy.get('kb_id')}")
-        except Exception as e:
-            # 记录失败但不影响主流程
-            mod_log_ok = False
-            mod_log_error = str(e)
-            print(f"[ERROR] Failed to insert modification record: {e}")
-            print(traceback.format_exc())
+            saved_id = generate_kb_id(client)
+            data.update(question_wiki_id=saved_id, kb_scope='formal')
+            modification_record.update(kb_id=saved_id, question_wiki_id=saved_id)
+            _require_kb_write_response(client.insert('knowledge_base_v1', data), '新增知识')
+        if has_requested_tags and _normalize_mod_diff_value(before_tags) != _normalize_mod_diff_value(requested_tags):
+            _kb_batch_replace_tags(client, {saved_id: requested_tags})
+        _write_kb_revision_logs(client, modification_record)
+        client.commit_deferred_transaction()
 
         quality_task_updated = False
         quality_task_id = str(raw_payload.get('quality_task_id') or '').strip()
+        quality_task_error = False
         if quality_task_id:
-            quality_task_updated = _quality_mark_task_processing(
-                quality_task_id,
-                latest_kb_update_time=data.get('update_time')
-            )
+            try:
+                quality_task_updated = _quality_mark_task_processing(
+                    quality_task_id, latest_kb_update_time=data.get('update_time')
+                )
+            except Exception:
+                quality_task_error = True
+                traceback.print_exc()
 
         graph_relation_refresh = {
             'expired_count': 0,
@@ -8578,8 +8520,8 @@ def update_kb_item():
                 print(f"[ERROR] Failed to invalidate knowledge graph relations: {graph_exc}")
 
         warnings = []
-        if not mod_log_ok:
-            warnings.append('修改记录保存失败，但数据已成功保存')
+        if quality_task_error:
+            warnings.append('知识和修改记录已保存，但质检任务状态未更新')
         if graph_relation_error:
             warnings.append('知识已保存，但关联关系失效处理失败，请在知识图谱中执行“检查失效关系”')
 
@@ -8589,8 +8531,9 @@ def update_kb_item():
             'operation_id': operation_id,
             'content_version': committed_version,
             'source_code': source_code,
-            'mod_log_ok': mod_log_ok,
-            'mod_log_error': mod_log_error,
+            'mod_log_ok': True,
+            'mod_log_error': '',
+            'tags_saved': has_requested_tags,
             'quality_task_updated': quality_task_updated,
             'confirmed_reference_count': len(confirmed_references),
             'graph_relation_refresh': graph_relation_refresh,
@@ -8601,11 +8544,15 @@ def update_kb_item():
     except Exception as e:
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(e)}), 500
+    finally:
+        _finish_kb_revision_write(client)
 
 @app.route('/api/kb/batch-update', methods=['POST'])
 @login_required
 def batch_update_kb_items():
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'success': False, 'message': '请求数据格式无效'}), 400
     if str(payload.get('table') or 'knowledge_base_v1').strip() != 'knowledge_base_v1':
         return jsonify({'success': False, 'message': '批量编辑只支持 V1'}), 400
 
@@ -8636,18 +8583,42 @@ def batch_update_kb_items():
         operations = _kb_batch_parse_operations(payload.get('operations'))
     except ValueError as exc:
         return jsonify({'success': False, 'message': str(exc)}), 400
+    operation_id = str(payload.get('operation_id') or '').strip() or f'kb-batch-{uuid.uuid4()}'
+    if not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', operation_id):
+        return jsonify({'success': False, 'message': 'operation_id 格式无效'}), 400
 
-    client = get_supabase_client()
-    if not client:
-        return jsonify({'success': False, 'message': '本地主库未配置'}), 500
-
+    client = None
     try:
+        client = get_supabase_client()
+        if (error := _kb_revision_client_error(client)) is not None:
+            return error
+        client.begin_kb_revision_transaction()
+        existing_logs = client.select_all(
+            'knowledge_base_modifications',
+            filters={
+                'operation_id': f'eq.{operation_id}',
+                'question_wiki_id': _postgrest_in_str(ids),
+                'change_type': 'eq.edit', 'record_scope': 'eq.formal',
+            },
+            columns='question_wiki_id', order_by='question_wiki_id',
+            page_size=1000, use_formal=False,
+        ) or []
+        completed_ids = list(dict.fromkeys(
+            str(row.get('question_wiki_id') or '').strip()
+            for row in existing_logs if isinstance(row, dict) and row.get('question_wiki_id')
+        ))
+        if completed_ids:
+            client.commit_deferred_transaction()
+            return jsonify({'success': True, 'idempotent': True, 'operation_id': operation_id,
+                            'count': len(completed_ids), 'applied_ids': completed_ids,
+                            'skipped_ids': [wiki_id for wiki_id in ids if wiki_id not in completed_ids],
+                            'mod_log_ok': True})
         rows = client.select_all(
             'knowledge_base_v1',
-            filters={'question_wiki_id': _postgrest_in_str(ids)},
+            filters={'question_wiki_id': _postgrest_in_str(ids), 'kb_scope': 'eq.formal'},
             columns='*',
             order_by='question_wiki_id',
-            page_size=1000
+            page_size=1000, use_formal=False,
         ) or []
         rows_by_id = {
             str(row.get('question_wiki_id') or '').strip(): dict(row)
@@ -8662,14 +8633,17 @@ def batch_update_kb_items():
                 'missing_ids': missing_ids
             }), 404
 
+        deleting_ids = [wiki_id for wiki_id in ids if rows_by_id[wiki_id].get('review_status') == 'deleting']
+        if deleting_ids:
+            return jsonify({'success': False, 'message': '选中记录中有正在删除的知识，无法批量修改。',
+                            'deleting_ids': deleting_ids}), 409
+
         tags_by_id = _kb_batch_fetch_tags_by_id(client, ids)
         operation_time = _now_iso_with_tz()
-        operation_id = f'kb-batch-{uuid.uuid4()}'
         pending_updates = []
         pending_tag_updates = {}
         modification_records = []
         skipped_ids = []
-        before_snapshots = {}
 
         for wiki_id in ids:
             before_row = dict(rows_by_id[wiki_id])
@@ -8678,7 +8652,6 @@ def batch_update_kb_items():
                     normalized_before = _kb_batch_normalize_list(before_row.get(list_field), list_field)
                     before_row[list_field] = _kb_batch_store_list(normalized_before, list_field)
             before_row['kb_tags'] = tags_by_id.get(wiki_id, [])
-            before_snapshots[wiki_id] = dict(before_row)
             after_row = dict(before_row)
 
             for operation in operations:
@@ -8706,7 +8679,7 @@ def batch_update_kb_items():
                 skipped_ids.append(wiki_id)
                 continue
 
-            if content_changed_fields:
+            if content_changed_fields or tags_changed:
                 after_row['review_status'] = 'modifying'
                 after_row['update_time'] = operation_time
                 update_data = {
@@ -8714,13 +8687,14 @@ def batch_update_kb_items():
                     for field in _kb_all_fields_allowlist()
                     if field in after_row and field not in ('question_wiki_id', 'review_status', 'update_time', 'kb_tags')
                 }
-                update_data['review_status'] = 'modifying'
+                update_data['review_status'] = 'creating' if before_row.get('review_status') == 'creating' else 'modifying'
+                update_data['content_version'] = int(before_row.get('content_version') or 1) + 1
                 update_data['update_time'] = operation_time
                 pending_updates.append((wiki_id, update_data))
             if tags_changed:
                 pending_tag_updates[wiki_id] = after_row['kb_tags']
 
-            if content_changed_fields:
+            if content_changed_fields or tags_changed:
                 modification_record = {
                     field: after_row.get(field)
                     for field in _kb_all_fields_allowlist()
@@ -8732,80 +8706,34 @@ def batch_update_kb_items():
                 modification_record['change_type'] = 'edit'
                 modification_record.pop('update_time', None)
                 modification_record['record_scope'] = 'formal'
+                modification_record['operation_id'] = operation_id
+                modification_record['base_version'] = int(before_row.get('content_version') or 1)
+                modification_record['committed_version'] = update_data['content_version']
                 modification_record['source_code'] = _resolve_kb_source_code(payload, _resolve_kb_change_source(payload))
                 _attach_change_meta(modification_record, {
                     'source': _resolve_kb_change_source(payload),
                     'before': before_obj,
                     'after': after_obj,
-                    'changed_fields': content_changed_fields,
+                    'changed_fields': changed_fields,
                     'operation_id': operation_id,
                     'batch_operation': True
                 })
                 modification_records.append(modification_record)
 
-        applied_ids = []
-        applied_content_ids = []
         for wiki_id, update_data in pending_updates:
-            response = client.update('knowledge_base_v1', update_data, {'question_wiki_id': f'eq.{wiki_id}'})
-            if response is not None and getattr(response, 'status_code', 500) >= 400:
-                rollback_failures = _kb_batch_rollback_content_and_tags(
-                    client,
-                    before_snapshots,
-                    applied_content_ids,
-                    [],
-                    operation_time,
-                )
-                return jsonify({
-                    'success': False,
-                    'message': f'保存失败，已尝试回滚: {getattr(response, "text", "unknown error")}',
-                    'operation_id': operation_id,
-                    'applied_ids': applied_ids,
-                    'failed_id': wiki_id,
-                    'rollback_failures': rollback_failures,
-                }), 500
-            if wiki_id not in applied_ids:
-                applied_ids.append(wiki_id)
-            if wiki_id not in applied_content_ids:
-                applied_content_ids.append(wiki_id)
+            response = _require_kb_write_response(client.update('knowledge_base_v1', update_data, {
+                'question_wiki_id': f'eq.{wiki_id}', 'kb_scope': 'eq.formal',
+                'content_version': f"eq.{update_data['content_version'] - 1}",
+            }, returning=True), '批量保存知识')
+            if len(response.json() or []) != 1:
+                return jsonify({'success': False, 'message': '内容版本并发冲突，未保存批量修改。',
+                                'failed_id': wiki_id}), 409
 
-        try:
-            _kb_batch_replace_tags(client, pending_tag_updates)
-            for wiki_id in pending_tag_updates:
-                if wiki_id not in applied_ids:
-                    applied_ids.append(wiki_id)
-        except Exception as exc:
-            rollback_failures = _kb_batch_rollback_content_and_tags(
-                client,
-                before_snapshots,
-                applied_content_ids,
-                list(pending_tag_updates),
-                operation_time,
-            )
-            return jsonify({
-                'success': False,
-                'message': f'标签保存失败，已尝试回滚: {exc}',
-                'operation_id': operation_id,
-                'applied_ids': applied_ids,
-                'tag_sync_failed': True,
-                'rollback_failures': rollback_failures,
-            }), 500
-
-        mod_log_ok = True
-        mod_log_error = ''
+        _kb_batch_replace_tags(client, pending_tag_updates)
         if modification_records:
-            try:
-                _convert_array_fields_to_json(modification_records)
-                log_response = _supabase_insert_drop_unknown_columns(
-                    client,
-                    'knowledge_base_modifications',
-                    modification_records
-                )
-                if log_response is not None and getattr(log_response, 'status_code', 500) >= 400:
-                    mod_log_ok = False
-                    mod_log_error = getattr(log_response, 'text', '修改记录保存失败')
-            except Exception as exc:
-                mod_log_ok = False
-                mod_log_error = str(exc)
+            _write_kb_revision_logs(client, modification_records)
+        client.commit_deferred_transaction()
+        applied_ids = [wiki_id for wiki_id in ids if wiki_id not in skipped_ids]
 
         return jsonify({
             'success': True,
@@ -8813,172 +8741,108 @@ def batch_update_kb_items():
             'count': len(applied_ids),
             'applied_ids': applied_ids,
             'skipped_ids': skipped_ids,
-            'mod_log_ok': mod_log_ok,
-            'mod_log_error': mod_log_error,
-            'warning': '修改记录保存失败，但数据已成功保存' if not mod_log_ok else None
+            'mod_log_ok': True,
+            'mod_log_error': '',
+            'warning': None
         })
     except Exception as exc:
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(exc)}), 500
+    finally:
+        _finish_kb_revision_write(client)
 
 
 @app.route('/api/kb/delete', methods=['POST'])
 @login_required
 def delete_kb_item():
-    data = request.json or {}
-    ids = data.get('ids', [])
-    if not ids:
-        return jsonify({'success': False, 'message': 'No IDs provided'}), 400
-    change_source = str(data.get('change_source') or data.get('source_module') or '').strip() or '知识库管理'
-
-    client = get_supabase_client()
-    if not client:
-        return jsonify({'success': False, 'message': '本地主库未配置'}), 500
-        
+    client = None
     try:
-        # 1. Fetch current data for these items to log them
-        # We need to snapshot them BEFORE "deleting" (marking as deleting)
-        # Actually we just need the data.
-        
-        # Quote IDs for PostgREST filter
-        b_ids_quoted = [f'"{bid}"' for bid in ids]
-        id_str = "(" + ",".join(b_ids_quoted) + ")"
-        
-        print(f"[DEBUG] Deleting IDs: {ids}")
-        print(f"[DEBUG] Filter string: in.{id_str}")
-        
-        # Snapshot the physical V1 rows.  The formal-release view may hide a
-        # pending row, which would leave the delete log without its source
-        # snapshot even though the status update succeeds.
-        fetch_resp = client.select(
-            'knowledge_base_v1',
-            page_size=1000,
-            filters={'question_wiki_id': f'in.{id_str}'},
-            use_formal=False,
-        )
-        
-        items_to_log = []
-        if fetch_resp.status_code < 400:
-            items_to_log = fetch_resp.json()
-            print(f"[DEBUG] Fetched {len(items_to_log)} items to log")
-        else:
-            print(f"[ERROR] Fetch failed: {fetch_resp.status_code} - {fetch_resp.text}")
-            return jsonify({
-                'success': False,
-                'code': 'delete_snapshot_fetch_failed',
-                'message': '读取删除前数据失败，已取消删除状态变更。',
-            }), 500
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({'success': False, 'message': '请求数据格式无效'}), 400
+        raw_ids = data.get('ids', [])
+        if not isinstance(raw_ids, list) or not raw_ids or any(
+            not isinstance(value, str) or not value.strip() for value in raw_ids
+        ):
+            return jsonify({'success': False, 'message': '请选择有效的知识记录'}), 400
+        ids = list(dict.fromkeys(value.strip() for value in raw_ids))
+        change_source = _resolve_kb_change_source(data)
+        operation_id = str(data.get('operation_id') or '').strip() or f'kb-delete-{uuid.uuid4()}'
+        if not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', operation_id):
+            return jsonify({'success': False, 'message': 'operation_id 格式无效'}), 400
 
-        found_ids = {
-            _normalize_kb_import_id(item.get('question_wiki_id'))
-            for item in items_to_log if isinstance(item, dict)
-        }
-        missing_ids = [
-            _normalize_kb_import_id(value)
-            for value in ids
-            if _normalize_kb_import_id(value) not in found_ids
-        ]
+        client = get_supabase_client()
+        if (error := _kb_revision_client_error(client)) is not None:
+            return error
+        client.begin_kb_revision_transaction()
+        items = []
+        for start in range(0, len(ids), 500):
+            items.extend(client.select_all('knowledge_base_v1', filters={
+                'question_wiki_id': _postgrest_in_str(ids[start:start + 500]), 'kb_scope': 'eq.formal',
+            }, order_by='question_wiki_id', use_formal=False))
+        found_ids = {item['question_wiki_id'] for item in items}
+        missing_ids = [wiki_id for wiki_id in ids if wiki_id not in found_ids]
         if missing_ids:
-            return jsonify({
-                'success': False,
-                'code': 'delete_items_not_found',
-                'message': '部分知识记录不存在，已取消删除。',
-                'missing_ids': missing_ids,
-            }), 404
-            
-        # 2. Update status to 'deleting' in knowledge_base_v1
-        # We can use update with 'in' filter? 
-        # Supabase update usually takes specific filters.
-        # But we can try updating where question_wiki_id in list.
-        # client.update signature: update(table, data, filters)
-        
-        # We need to loop if client.update doesn't support bulk update with different IDs (it doesn't).
-        # But here we are setting SAME status for ALL IDs.
-        # So we can use: update knowledge_base_v1 set review_status='deleting' where question_wiki_id in (...)
-        
-        _activity_archive_require_immediate_persistence(client)
-        print(f"[DEBUG] Updating review_status to 'deleting'")
-        update_resp = client.update('knowledge_base_v1', {'review_status': 'deleting'}, {'question_wiki_id': f'in.{id_str}'})
-        
-        print(f"[DEBUG] Update response: {update_resp.status_code}")
-        if update_resp.status_code >= 400:
-            error_msg = f"Failed to update status: {update_resp.text}"
-            print(f"[ERROR] {error_msg}")
-            return jsonify({'success': False, 'message': error_msg}), 500
-             
-        # 3. Log to modifications. Disable the outbox here: deletion must not
-        # report success until its audit row is persisted immediately.
-        if items_to_log:
-            mod_records = []
-            for item in items_to_log:
-                mod_rec = item.copy()
-                mod_rec['kb_id'] = item.get('question_wiki_id')
-                mod_rec['modifier'] = current_user.username if current_user.is_authenticated else 'system'
-                mod_rec['modification_time'] = _now_iso_with_tz()
-                mod_rec['change_type'] = 'delete'
-                # knowledge_base_modifications does not have knowledge_base_v1's
-                # update_time column and requires an explicit audit scope.
-                mod_rec.pop('update_time', None)
-                mod_rec['record_scope'] = 'formal'
-                before_obj = _snapshot_mod_fields(item)
-                after_obj = None
-                changed_fields = _compute_mod_changed_fields(before_obj, after_obj)
-                _attach_change_meta(mod_rec, {
-                    'source': change_source,
-                    'before': before_obj,
-                    'after': after_obj,
-                    'changed_fields': changed_fields
-                })
-                if 'id' in mod_rec:
-                    del mod_rec['id']
-                if 'review_status' in mod_rec:
-                    del mod_rec['review_status']
-                mod_records.append(mod_rec)
-            
-            # Bulk insert
-            # 转换数组字段为 JSON 字符串
-            _convert_array_fields_to_json(mod_records)
-            
-            print(f"[DEBUG] Inserting {len(mod_records)} modification records")
-            _activity_archive_require_immediate_persistence(client)
-            mod_log_resp = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', mod_records)
-            if mod_log_resp is None or getattr(mod_log_resp, 'status_code', 500) >= 400:
-                log_error = getattr(mod_log_resp, 'text', '') if mod_log_resp is not None else ''
-                rollback_failures = []
-                rows_by_status = {}
-                for item in items_to_log:
-                    wiki_id = _normalize_kb_import_id(item.get('question_wiki_id'))
-                    if not wiki_id:
-                        continue
-                    prior_status = str(item.get('review_status') or 'unadjusted')
-                    rows_by_status.setdefault(prior_status, []).append(wiki_id)
-                for prior_status, wiki_ids in rows_by_status.items():
-                    rollback_resp = client.update(
-                        'knowledge_base_v1',
-                        {'review_status': prior_status},
-                        {'question_wiki_id': f'in.{_postgrest_in_str(wiki_ids)}'},
-                    )
-                    if rollback_resp is None or getattr(rollback_resp, 'status_code', 500) >= 400:
-                        rollback_failures.append({
-                            'review_status': prior_status,
-                            'ids': wiki_ids,
-                            'error': getattr(rollback_resp, 'text', '') if rollback_resp is not None else '',
-                        })
-                return jsonify({
-                    'success': False,
-                    'code': 'delete_modification_write_failed',
-                    'message': '删除记录未写入修改记录，已尝试恢复主表状态。' + (f' 数据库错误：{log_error}' if log_error else ''),
-                    'rollback_failures': rollback_failures,
-                }), 500
-        
-        print(f"[SUCCESS] Deleted {len(ids)} items")
-        return jsonify({'success': True, 'count': len(ids)})
+            return jsonify({'success': False, 'code': 'delete_items_not_found',
+                            'message': '部分知识记录不存在，未执行删除。', 'missing_ids': missing_ids}), 404
 
-    except Exception as e:
-        error_msg = str(e)
-        print(f"[ERROR] Delete failed: {error_msg}")
+        existing_delete_logs = client.select_all(
+            'knowledge_base_modifications',
+            filters={
+                'kb_id': _postgrest_in_str(ids),
+                'change_type': 'eq.delete',
+            },
+            columns='kb_id,question_wiki_id', order_by='kb_id',
+            page_size=1000, use_formal=False,
+        ) or []
+        logged_delete_ids = {
+            str(row.get('question_wiki_id') or row.get('kb_id') or '').strip()
+            for row in existing_delete_logs if isinstance(row, dict)
+        }
+        records = []
+        for item in items:
+            wiki_id = item['question_wiki_id']
+            if item.get('review_status') == 'deleting' and wiki_id in logged_delete_ids:
+                continue
+            before = _snapshot_mod_fields(item)
+            record = _build_kb_modification_record(
+                change_source, current_user.username if current_user.is_authenticated else 'system',
+                'delete', wiki_id, before, None, _compute_mod_changed_fields(before, None), base_row=item,
+            )
+            record['operation_id'] = operation_id
+            records.append(record)
+        for start in range(0, len(records), 500):
+            batch = records[start:start + 500]
+            for record in batch:
+                item = next(item for item in items if item['question_wiki_id'] == record['kb_id'])
+                try:
+                    expected_version = int(item.get('content_version') or 1)
+                except (TypeError, ValueError):
+                    expected_version = 1
+                response = _require_kb_write_response(client.update('knowledge_base_v1', {
+                    'review_status': 'deleting'
+                }, {
+                    'question_wiki_id': f"eq.{record['kb_id']}",
+                    'kb_scope': 'eq.formal',
+                    'content_version': f'eq.{expected_version}',
+                    'review_status': f"eq.{item.get('review_status') or 'unadjusted'}",
+                }, returning=True), '标记删除中')
+                if len(response.json() or []) != 1:
+                    return jsonify({'success': False, 'message': '选中记录已变化，未执行删除。'}), 409
+            try:
+                _write_kb_revision_logs(client, batch)
+            except Exception:
+                traceback.print_exc()
+                return jsonify({'success': False, 'code': 'delete_modification_write_failed',
+                                'message': '删除记录未能写入修改记录，本次删除未提交。'}), 500
+
+        client.commit_deferred_transaction()
+        return jsonify({'success': True, 'count': len(ids), 'newly_marked_count': len(records)})
+    except Exception as exc:
         traceback.print_exc()
-        return jsonify({'success': False, 'message': error_msg}), 500
+        return jsonify({'success': False, 'message': str(exc)}), 500
+    finally:
+        _finish_kb_revision_write(client)
 
 
 @app.route('/api/kb/activity-archives', methods=['GET'])
@@ -9425,113 +9289,100 @@ def get_kb_item_tags():
 @app.route('/api/kb/item/tags', methods=['PUT'])
 @login_required
 def put_kb_item_tags():
-    client = get_supabase_client()
-    if not client:
-        return jsonify({'success': False, 'message': '本地主库未配置'}), 500
-
-    data = request.json or {}
-    library_type = str(data.get('libraryType') or 'current').strip().lower()
-    if library_type != 'current':
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'message': '请求数据格式无效'}), 400
+    if str(data.get('libraryType') or 'current').strip().lower() != 'current':
         return jsonify({'success': False, 'message': 'Invalid libraryType'}), 400
-
     wiki_id = str(data.get('question_wiki_id') or data.get('id') or '').strip()
     if not wiki_id:
         return jsonify({'success': False, 'message': 'question_wiki_id is required'}), 400
+    raw_tags = data.get('tagNames', data.get('tags', []))
+    normalized = _kb_batch_normalize_list(raw_tags, 'kb_tags')[:200]
+    operation_id = str(data.get('operation_id') or '').strip() or f'kb-tags-{uuid.uuid4()}'
+    if not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', operation_id):
+        return jsonify({'success': False, 'message': 'operation_id 格式无效'}), 400
 
-    tag_names = data.get('tagNames') or data.get('tags') or []
-    if isinstance(tag_names, str):
-        # Allow passing a string like "a,b,c"
-        tag_names = re.split(r'[,，\n]', tag_names)
-    if not isinstance(tag_names, list):
-        tag_names = []
-
-    # Normalize + dedupe + trim
-    normalized = []
-    seen = set()
-    for t in tag_names:
-        s = str(t or '').strip()
-        if not s:
-            continue
-        key = s.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        normalized.append(s)
-    normalized = normalized[:200]
-
+    client = None
     try:
-        before_tags = _kb_batch_fetch_tags_by_id(client, [wiki_id]).get(wiki_id, []) if library_type == 'current' else []
+        client = get_supabase_client()
+        if (error := _kb_revision_client_error(client)) is not None:
+            return error
+        client.begin_kb_revision_transaction()
+        rows = client.select_all(
+            'knowledge_base_v1',
+            filters={'question_wiki_id': f'eq.{wiki_id}', 'kb_scope': 'eq.formal'},
+            columns='*', order_by='question_wiki_id', page_size=1, use_formal=False,
+        ) or []
+        if not rows:
+            return jsonify({'success': False, 'message': '知识记录不存在'}), 404
+        base_row = dict(rows[0])
+        if base_row.get('review_status') == 'deleting':
+            return jsonify({'success': False, 'message': '这条知识正在删除，不能修改标签。'}), 409
+        before_tags = _kb_batch_fetch_tags_by_id(client, [wiki_id]).get(wiki_id, [])
         tags_changed = _normalize_mod_diff_value(before_tags) != _normalize_mod_diff_value(normalized)
+        if not tags_changed:
+            client.commit_deferred_transaction()
+            return jsonify({'success': True, 'count': len(before_tags), 'changed': False,
+                            'mod_log_ok': True, 'tags_saved': True})
 
-        # Always replace mapping for this item/library_type
-        client.delete('kb_item_tags', {'library_type': f'eq.{library_type}', 'question_wiki_id': f'eq.{wiki_id}'})
+        try:
+            base_version = int(base_row.get('content_version') or 1)
+        except (TypeError, ValueError):
+            base_version = 1
+        committed_version = base_version + 1
+        status = 'creating' if base_row.get('review_status') == 'creating' else 'modifying'
+        updated = _require_kb_write_response(client.update('knowledge_base_v1', {
+            'review_status': status,
+            'content_version': committed_version,
+            'update_time': _now_iso_with_tz(),
+        }, {
+            'question_wiki_id': f'eq.{wiki_id}', 'kb_scope': 'eq.formal',
+            'content_version': f'eq.{base_version}',
+        }, returning=True), '更新知识版本')
+        if len(updated.json() or []) != 1:
+            return jsonify({'success': False, 'conflict': True,
+                            'message': '知识内容已被其他操作修改，请刷新后重试。'}), 409
 
-        if not normalized:
-            tag_ids = []
-        else:
-            tag_ids = None
-
-        if normalized:
-            # 1) Fetch all existing tags to avoid N queries
-            exist_tags = client.select_all('kb_tags', columns='id,name', page_size=1000) or []
-            name_to_id_lower = {}
-            for t in exist_tags:
-                if isinstance(t, dict) and t.get('id') and t.get('name'):
-                    name_to_id_lower[str(t['name']).strip().lower()] = t['id']
-
-            # 2) Insert missing tags
-            missing = [n for n in normalized if n.lower() not in name_to_id_lower]
-            if missing:
-                to_insert = [{'name': n} for n in missing]
-                # Unique constraint: name
-                client.upsert('kb_tags', to_insert, on_conflict='name')
-
-                # Re-fetch to get ids
-                exist_tags = client.select_all('kb_tags', columns='id,name', page_size=1000) or []
-                name_to_id_lower = {}
-                for t in exist_tags:
-                    if isinstance(t, dict) and t.get('id') and t.get('name'):
-                        name_to_id_lower[str(t['name']).strip().lower()] = t['id']
-
-            tag_ids = [name_to_id_lower[n.lower()] for n in normalized if n.lower() in name_to_id_lower and name_to_id_lower[n.lower()]]
-
-        if tag_ids:
-            # 3) Insert mapping rows
-            rows = []
-            for tid in tag_ids:
-                rows.append({
-                    'library_type': library_type,
-                    'question_wiki_id': wiki_id,
-                    'tag_id': tid
-                })
-
-            batch_size = 500
-            for i in range(0, len(rows), batch_size):
-                batch = rows[i:i + batch_size]
-                resp = client.insert('kb_item_tags', batch)
-                if resp is not None and getattr(resp, 'status_code', 0) >= 400:
-                    return jsonify({'success': False, 'message': getattr(resp, 'text', 'insert failed')}), 500
-                time.sleep(0.05)
-
-        return jsonify({'success': True, 'count': len(tag_ids), 'changed': tags_changed,
-                        'mod_log_ok': True, 'mod_log_error': ''})
-    except Exception as e:
+        _kb_batch_replace_tags(client, {wiki_id: normalized})
+        before_obj = _snapshot_mod_fields(base_row)
+        after_obj = dict(before_obj)
+        before_obj['kb_tags'] = before_tags
+        after_obj['kb_tags'] = normalized
+        record = _build_kb_modification_record(
+            _resolve_kb_change_source(data),
+            current_user.username if current_user.is_authenticated else 'system',
+            'edit', wiki_id, before_obj, after_obj,
+            _compute_mod_changed_fields(before_obj, after_obj), base_row=base_row,
+        )
+        record.update(operation_id=operation_id, base_version=base_version,
+                      committed_version=committed_version)
+        _write_kb_revision_logs(client, record)
+        client.commit_deferred_transaction()
+        return jsonify({'success': True, 'count': len(normalized), 'changed': True,
+                        'mod_log_ok': True, 'tags_saved': True})
+    except Exception as exc:
         traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        return jsonify({'success': False, 'message': str(exc)}), 500
+    finally:
+        _finish_kb_revision_write(client)
+
 
 @app.route('/api/kb/complete_revision', methods=['POST'])
 @login_required
 def complete_revision():
-    client = get_supabase_client()
-    if not client:
-        return jsonify({'success': False, 'message': '本地主库未配置'}), 500
-        
+    client = None
     try:
+        client = get_supabase_client()
+        if (error := _kb_revision_client_error(client)) is not None:
+            return error
+        client.begin_kb_revision_transaction()
         # Completing a revision commits pending edits, but a row marked
         # ``deleting`` is a staged physical delete.  The previous
         # implementation reset all three states to ``unadjusted`` and thus
         # silently resurrected rows the user had already approved for delete.
         deleting_ids = []
+        deleting_rows = []
         page = 1
         page_size = 1000
         while True:
@@ -9540,7 +9391,7 @@ def complete_revision():
                 page=page,
                 page_size=page_size,
                 filters={'review_status': 'eq.deleting'},
-                columns='question_wiki_id',
+                columns='*',
                 order_by='question_wiki_id',
                 order_dir='asc',
                 use_formal=False,
@@ -9548,6 +9399,7 @@ def complete_revision():
             if deleting_resp is None or getattr(deleting_resp, 'status_code', 500) >= 400:
                 return jsonify({'success': False, 'message': getattr(deleting_resp, 'text', '') or '读取待删除记录失败'}), 500
             rows = deleting_resp.json() or []
+            deleting_rows.extend(row for row in rows if isinstance(row, dict))
             deleting_ids.extend(
                 _normalize_kb_import_id(row.get('question_wiki_id'))
                 for row in rows
@@ -9557,7 +9409,35 @@ def complete_revision():
                 break
             page += 1
         deleting_ids = list(dict.fromkeys(deleting_ids))
-        deletion = _delete_kb_items_physical(client, deleting_ids)
+        existing_delete_logs = client.select_all(
+            'knowledge_base_modifications',
+            filters={
+                'kb_id': _postgrest_in_str(deleting_ids),
+                'change_type': 'eq.delete',
+            },
+            columns='kb_id,question_wiki_id', order_by='kb_id',
+            page_size=1000, use_formal=False,
+        ) or []
+        logged_delete_ids = {
+            str(row.get('question_wiki_id') or row.get('kb_id') or '').strip()
+            for row in existing_delete_logs if isinstance(row, dict)
+        }
+        recovery_records = []
+        for row in deleting_rows:
+            wiki_id = _normalize_kb_import_id(row.get('question_wiki_id'))
+            if not wiki_id or wiki_id in logged_delete_ids:
+                continue
+            before = _snapshot_mod_fields(row)
+            record = _build_kb_modification_record(
+                '知识库管理', current_user.username if current_user.is_authenticated else 'system-recovery',
+                'delete', wiki_id, before, None, _compute_mod_changed_fields(before, None), base_row=row,
+            )
+            record['operation_id'] = f'kb-revision-recovery-{uuid.uuid4()}'
+            recovery_records.append(record)
+        if recovery_records:
+            _write_kb_revision_logs(client, recovery_records)
+
+        deletion = _delete_kb_items_physical(client, deleting_ids, strict_related=True)
         if not deletion.get('success'):
             return jsonify({
                 'success': False,
@@ -9583,6 +9463,7 @@ def complete_revision():
                 'deleted_ids': deletion.get('ids', []),
             }), 500
 
+        client.commit_deferred_transaction()
         return jsonify({
             'success': True,
             'deleted_count': deletion.get('count', 0),
@@ -9593,6 +9474,8 @@ def complete_revision():
     except Exception as e:
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(e)}), 500
+    finally:
+        _finish_kb_revision_write(client)
 
 @app.route('/api/kb/modifications', methods=['GET'])
 @login_required
@@ -10255,25 +10138,23 @@ def export_kb_modifications_smart_merge():
                 for f in fields_b:
                     final_obj[f] = delete_snapshot.get(f)
             else:
-                # Newly added records can be present in the modification log
-                # before their V1 row is materialized.  In that window the
-                # create record's after snapshot is the only complete source
-                # for the export; otherwise the current V1 row remains
-                # authoritative.
+                # The V1 row is authoritative when it has content.  If it has
+                # not materialized yet, replay the newest available full after
+                # snapshot; falling back specifically to the create snapshot can
+                # export stale content after a later edit.
                 content_source = kb_base
-                create_mod = next(
-                    (
-                        m for m in mods
-                        if str(m.get('change_type') or '').strip().lower()
-                        in ('create', 'insert', 'add', '新增', '增加')
-                    ),
-                    None,
-                )
-                if create_mod and isinstance(create_mod.get('after'), dict):
-                    has_current_content = any(kb_base.get(field) not in (None, '', [], {}) for field in content_fields)
-                    has_snapshot_content = any(create_mod['after'].get(field) not in (None, '', [], {}) for field in content_fields)
-                    if not has_current_content and has_snapshot_content:
-                        content_source = create_mod['after']
+                has_current_content = any(kb_base.get(field) not in (None, '', [], {}) for field in content_fields)
+                if not has_current_content:
+                    latest_snapshot = next(
+                        (
+                            m.get('after') for m in mods
+                            if isinstance(m.get('after'), dict)
+                            and any(m['after'].get(field) not in (None, '', [], {}) for field in content_fields)
+                        ),
+                        None,
+                    )
+                    if latest_snapshot is not None:
+                        content_source = latest_snapshot
                 final_obj = {
                     'question_wiki_id': wid,
                     'products': '',
@@ -10920,6 +10801,159 @@ def list_archives():
             'created_at': b.created_at.isoformat() + 'Z' if b.created_at else None
         })
     return jsonify({'success': True, 'data': data})
+
+@app.route('/api/archives/search', methods=['GET'])
+@login_required
+def search_archives():
+    q = str(request.args.get('q') or '').strip()
+    if not q:
+        return jsonify({'success': False, 'message': '请输入搜索关键词'}), 400
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+        page_size = min(100, max(1, int(request.args.get('pageSize', 50))))
+    except (TypeError, ValueError):
+        page, page_size = 1, 50
+
+    batches = []
+    records = []
+    loaded_remote = False
+    if is_supabase_archives_enabled():
+        try:
+            client = get_supabase_client()
+            if (client
+                    and _supabase_table_exists(client, 'archive_batch')
+                    and _supabase_table_exists(client, 'archive_record')):
+                batches = client.select_all(
+                    'archive_batch', order_by='created_at', order_dir='desc', page_size=1000
+                ) or []
+                records = client.select_all(
+                    'archive_record', order_by='modify_time', order_dir='desc', page_size=1000
+                ) or []
+                loaded_remote = True
+        except Exception as exc:
+            print(f'[ERROR] Failed to search remote archives: {exc}')
+            return jsonify({'success': False, 'message': '归档内容搜索失败，请稍后重试'}), 500
+
+    if not loaded_remote:
+        batches = ArchiveBatch.query.order_by(ArchiveBatch.created_at.desc()).all()
+        records = ArchiveRecord.query.order_by(
+            ArchiveRecord.modify_time.desc().nullslast(), ArchiveRecord.id.desc()
+        ).all()
+
+    def _archive_search_text(value):
+        if value is None:
+            return ''
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except Exception:
+            return str(value)
+
+    def _archive_datetime_text(value):
+        if value is None:
+            return None
+        text = value.isoformat() if hasattr(value, 'isoformat') else str(value)
+        if text and not text.endswith('Z') and '+' not in text[10:] and not text.endswith(' UTC'):
+            text += 'Z'
+        return text
+
+    batch_by_id = {}
+    for batch in batches:
+        batch_id = batch.get('id') if isinstance(batch, dict) else batch.id
+        batch_by_id[str(batch_id)] = batch
+
+    needle = q.casefold()
+    batch_matches = set()
+    for batch_id, batch in batch_by_id.items():
+        batch_name = batch.get('batch_name') if isinstance(batch, dict) else batch.batch_name
+        if needle in str(batch_name or '').casefold():
+            batch_matches.add(batch_id)
+
+    matches = []
+    for record in records:
+        if isinstance(record, dict):
+            record_id = record.get('id')
+            batch_id = record.get('batch_id')
+            record_json = record.get('record_json')
+            modify_time = record.get('modify_time')
+        else:
+            record_id = record.id
+            batch_id = record.batch_id
+            record_json = record.record_json
+            modify_time = record.modify_time
+        batch_key = str(batch_id)
+        batch = batch_by_id.get(batch_key)
+        if batch is None:
+            continue
+        try:
+            item = record_json if isinstance(record_json, dict) else json.loads(record_json or '{}')
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        item = _without_hidden_products_in_mod_item(item)
+
+        def _latest(field):
+            after = item.get('after')
+            before = item.get('before')
+            if isinstance(after, dict) and field in after:
+                return after[field]
+            if isinstance(before, dict) and field in before:
+                return before[field]
+            return item.get(field)
+
+        question = _latest('question')
+        answer = _latest('answer')
+        products = _latest('products')
+        if not products:
+            products = _latest('product_name') or _latest('product')
+
+        # Search both archived snapshots so users can find a KB by values that
+        # were later changed; show the after snapshot when one exists.
+        searchable_values = []
+        for snapshot in (item.get('before'), item.get('after'), item):
+            if not isinstance(snapshot, dict):
+                continue
+            searchable_values.extend(
+                snapshot.get(field)
+                for field in ('question', 'answer', 'products', 'product_name', 'product')
+            )
+        batch_match = batch_key in batch_matches
+        content_match = any(
+            needle in _archive_search_text(value).casefold()
+            for value in searchable_values
+        )
+        if not (batch_match or content_match):
+            continue
+
+        batch_name = batch.get('batch_name') if isinstance(batch, dict) else batch.batch_name
+        batch_created_at = batch.get('created_at') if isinstance(batch, dict) else batch.created_at
+        matches.append({
+            'archive_record_id': record_id,
+            'batch_id': batch_id,
+            'batch_name': batch_name,
+            'batch_created_at': _archive_datetime_text(batch_created_at),
+            'question_wiki_id': item.get('question_wiki_id') or item.get('kb_id'),
+            'question': question,
+            'answer': answer,
+            'products': products,
+            'modify_time': _archive_datetime_text(modify_time),
+        })
+
+    matches.sort(
+        key=lambda row: (str(row.get('batch_created_at') or ''), str(row.get('modify_time') or '')),
+        reverse=True,
+    )
+    total = len(matches)
+    start = (page - 1) * page_size
+    return jsonify({
+        'success': True,
+        'data': matches[start:start + page_size],
+        'total': total,
+        'page': page,
+        'pageSize': page_size,
+    })
 
 @app.route('/api/archives', methods=['POST'])
 @login_required
@@ -15394,9 +15428,21 @@ class LocalPostgreSQLClient:
             self.connection.close()
             print("🔒 数据库连接已关闭")
 
+    def table_exists(self, table):
+        self._ensure_connection()
+        rows = self._execute_query('SELECT to_regclass(%s) AS relation_name',
+                                   [f'public.{table}'], fetch=True)
+        return bool(rows and rows[0].get('relation_name'))
+
     def begin_deferred_transaction(self):
         self._ensure_connection()
         self._defer_commit = True
+
+    def begin_kb_revision_transaction(self):
+        """Serialize revision writes before reading their state or snapshots."""
+        self.begin_deferred_transaction()
+        self._execute_query("SET LOCAL lock_timeout = '5s'", fetch=False)
+        self._execute_query('LOCK TABLE knowledge_base_v1 IN SHARE ROW EXCLUSIVE MODE', fetch=False)
 
     def commit_deferred_transaction(self):
         self._ensure_connection()

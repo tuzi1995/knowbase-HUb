@@ -3309,6 +3309,26 @@
     font-size: 12px;
 }
 
+#kbEditModal .kb-edit-mapping-picker {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+}
+
+#kbEditModal .kb-edit-mapping-picker select {
+    width: 100%;
+    min-width: 0;
+    text-overflow: ellipsis;
+}
+
+#kbEditModal .kb-edit-mapping-preview {
+    overflow-wrap: anywhere;
+}
+
+#kbEditModal .kb-edit-mapping-preview:empty {
+    display: none;
+}
+
 .mm-model-input-group {
     margin-bottom: 14px;
 }
@@ -10151,6 +10171,7 @@ textarea {
 /* Confirmed references remain internal editor metadata and never alter the answer body. */
 #kbEditModal .kb-reference-panel {
     border: 1px solid #d8e6de;
+    border-radius: 10px;
     background: #f8fcf9;
     padding: 12px;
 }
@@ -10172,11 +10193,11 @@ textarea {
 #kbEditModal .kb-reference-status {
     color: #617167;
     font-size: 12px;
-    line-height: 1.5;
+    line-height: 1.45;
 }
 
 #kbEditModal .kb-reference-status {
-    margin-top: 8px;
+    margin-top: 6px;
 }
 
 #kbEditModal .kb-reference-status.is-error {
@@ -10185,18 +10206,20 @@ textarea {
 
 #kbEditModal .kb-reference-candidates {
     display: grid;
-    gap: 8px;
-    margin-top: 10px;
+    gap: 6px;
+    margin-top: 8px;
 }
 
 #kbEditModal .kb-reference-candidate {
     border: 1px solid #d8e6de;
+    border-radius: 6px;
     background: #fff;
-    padding: 10px;
+    padding: 8px 10px;
 }
 
 #kbEditModal .kb-reference-candidate.is-selected {
     border-color: #4f9d69;
+    background: #f2faf4;
     box-shadow: inset 3px 0 0 #4f9d69;
 }
 
@@ -10204,14 +10227,28 @@ textarea {
     color: #24362b;
     font-size: 13px;
     font-weight: 600;
-    line-height: 1.45;
+    line-height: 1.4;
+}
+
+#kbEditModal .kb-reference-candidates:not(.is-expanded) .kb-reference-candidate-question {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 #kbEditModal .kb-reference-candidate-answer {
     color: #59665e;
     font-size: 12px;
-    line-height: 1.5;
-    margin-top: 5px;
+    line-height: 1.45;
+    margin-top: 4px;
+    overflow-wrap: anywhere;
+}
+
+#kbEditModal .kb-reference-candidates:not(.is-expanded) .kb-reference-candidate-answer {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
 }
 
 #kbEditModal .kb-reference-candidate-footer {
@@ -10219,12 +10256,34 @@ textarea {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-top: 8px;
+    margin-top: 6px;
 }
 
 #kbEditModal .kb-reference-candidate-reason {
+    min-width: 0;
+    overflow: hidden;
     color: #267044;
     font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#kbEditModal .kb-reference-candidate-footer .action-btn {
+    flex: 0 0 auto;
+    padding: 4px 8px;
+}
+
+#kbEditModal .kb-reference-toggle {
+    width: 100%;
+    margin-top: 8px;
+    border-style: dashed;
+    background: transparent;
+    color: #267044;
+    text-align: center;
+}
+
+#kbEditModal .kb-reference-toggle[hidden] {
+    display: none;
 }
 
 /* Matrix clone review */

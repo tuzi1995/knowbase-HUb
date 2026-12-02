@@ -1476,6 +1476,47 @@ function renderKBEditMappingTags(productValue) {
             : `<span class="kb-mapping-tags-empty">${kbMappingTagsConfig ? '无完全匹配的分类映射' : '映射标签暂不可用'}</span>`;
     });
 }
+
+function getKBEditMappingModels(category) {
+    if (!category || !Object.hasOwn(kbMappingTagsConfig || {}, category)) return [];
+    const models = kbMappingTagsConfig[category];
+    return Array.isArray(models) ? __kbEditParseProductNames(models.join(','), true) : [];
+}
+
+function renderKBEditMappingPicker(loading = false) {
+    const select = document.getElementById('kbEditMappingCategorySelect');
+    if (!select) return;
+    const categories = loading ? [] : orderedMappingCategories(kbMappingTagsConfig, kbMappingCategoryOrder)
+        .filter(category => category.trim() && getKBEditMappingModels(category).length);
+    let placeholder = '请选择映射分类';
+    if (loading) placeholder = '正在加载映射分类…';
+    else if (!kbMappingTagsConfig) placeholder = '映射分类暂不可用';
+    else if (!categories.length) placeholder = '暂无包含型号的映射分类';
+    select.replaceChildren(new Option(placeholder, ''));
+    categories.forEach(category => select.add(new Option(category, category)));
+    select.disabled = !categories.length;
+    previewKBEditMappingSelection();
+}
+
+function previewKBEditMappingSelection() {
+    const select = document.getElementById('kbEditMappingCategorySelect');
+    const button = document.getElementById('kbEditApplyMappingBtn');
+    const preview = document.getElementById('kbEditMappingModelsPreview');
+    const models = getKBEditMappingModels(select?.value);
+    if (button) button.disabled = !models.length;
+    if (preview) preview.textContent = models.length ? `将替换为 ${models.length} 个型号（${models.join('、')}）` : '';
+}
+
+function applyKBEditMappingSelection() {
+    const select = document.getElementById('kbEditMappingCategorySelect');
+    const input = document.getElementById('kbEditProductName');
+    if (!input || !select || select.disabled) return;
+    const models = getKBEditMappingModels(select.value);
+    if (!models.length) return;
+    __kbEditApplyProductsToForm(models.join(','));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
 let kbSortBy = 'question_wiki_id';
 let kbSortDir = 'desc';
 let kbShowSelectedOnly = false;
@@ -12952,23 +12993,163 @@ async function confirmCreateArchiveFromCurrent() {
 window.confirmCreateArchiveFromCurrent = confirmCreateArchiveFromCurrent;
 
 let archiveBatches = [];
+let archiveSearchResults = [];
+let archiveSearchQuery = '';
+let archiveSearchCurrentPage = 1;
+let archiveSearchPageSize = 50;
+let archiveSearchTotal = 0;
+let archiveSearchRequestSeq = 0;
 async function loadArchives() {
-    const tbody = document.getElementById('archiveTableBody');
-    if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-message">加载中...</td></tr>';
-    const q = document.getElementById('archiveSearchQ')?.value || '';
+    const q = String(document.getElementById('archiveSearchQ')?.value || '').trim();
+    const batchContainer = document.getElementById('archiveBatchTableContainer');
+    const resultsContainer = document.getElementById('archiveSearchResultsContainer');
+    const searchStatus = document.getElementById('archiveSearchStatus');
+    const batchBody = document.getElementById('archiveTableBody');
+    const resultsBody = document.getElementById('archiveSearchResultsBody');
+    const isSearch = !!q;
+    if (q !== archiveSearchQuery) {
+        archiveSearchQuery = q;
+        archiveSearchCurrentPage = 1;
+    }
+    const pagination = document.getElementById('archiveSearchPagination');
+    if (batchContainer) {
+        batchContainer.hidden = isSearch;
+        batchContainer.style.display = isSearch ? 'none' : '';
+    }
+    if (resultsContainer) {
+        resultsContainer.hidden = !isSearch;
+        resultsContainer.style.display = isSearch ? '' : 'none';
+    }
+    if (pagination) {
+        pagination.hidden = !isSearch;
+        pagination.style.display = 'none';
+    }
+    if (searchStatus) searchStatus.textContent = '';
+    const requestSeq = ++archiveSearchRequestSeq;
+
     try {
-        const res = await api(`/archives?q=${encodeURIComponent(q)}`);
+        if (isSearch) {
+            if (resultsBody) resultsBody.innerHTML = '<tr><td colspan="7" class="empty-message">正在搜索归档内容...</td></tr>';
+            const params = new URLSearchParams({
+                q,
+                page: String(archiveSearchCurrentPage),
+                pageSize: String(archiveSearchPageSize),
+            });
+            const res = await api(`/archives/search?${params.toString()}`);
+            if (requestSeq !== archiveSearchRequestSeq) return;
+            if (!res || !res.success) throw new Error(res?.message || '搜索失败');
+            archiveSearchResults = Array.isArray(res.data) ? res.data : [];
+            archiveSearchTotal = Number(res.total || 0);
+            renderArchiveSearchResults();
+            renderArchiveSearchPagination();
+            if (searchStatus) searchStatus.textContent = `共匹配 ${archiveSearchTotal} 条`;
+            return;
+        }
+
+        if (batchBody) batchBody.innerHTML = '<tr><td colspan="6" class="empty-message">加载中...</td></tr>';
+        const res = await api('/archives');
+        if (requestSeq !== archiveSearchRequestSeq) return;
         if (res && res.success) {
             archiveBatches = res.data || [];
             renderArchivesTable();
         } else {
-            if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="error-message">加载失败</td></tr>';
+            if (batchBody) batchBody.innerHTML = '<tr><td colspan="6" class="error-message">加载失败</td></tr>';
         }
     } catch (e) {
-        if (tbody) tbody.innerHTML = `<tr><td colspan="6" class="error-message">加载失败: ${_escapeHtml(e.message)}</td></tr>`;
+        if (requestSeq !== archiveSearchRequestSeq) return;
+        const message = _escapeHtml(e?.message || String(e));
+        if (isSearch) {
+            if (resultsBody) resultsBody.innerHTML = `<tr><td colspan="7" class="error-message">搜索失败: ${message}</td></tr>`;
+        } else if (batchBody) {
+            batchBody.innerHTML = `<tr><td colspan="6" class="error-message">加载失败: ${message}</td></tr>`;
+        }
     }
 }
 window.loadArchives = loadArchives;
+
+(function bindArchiveSearchEnter() {
+    const input = document.getElementById('archiveSearchQ');
+    if (!input || input.dataset.enterBound === '1') return;
+    input.dataset.enterBound = '1';
+    input.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            loadArchives();
+        }
+    });
+})();
+
+function renderArchiveSearchPagination() {
+    const pagination = document.getElementById('archiveSearchPagination');
+    const pageInfo = document.getElementById('archiveSearchPageInfo');
+    const prev = document.getElementById('archiveSearchPrevBtn');
+    const next = document.getElementById('archiveSearchNextBtn');
+    const totalPages = Math.max(1, Math.ceil(archiveSearchTotal / archiveSearchPageSize));
+    const shouldShow = !!archiveSearchQuery && archiveSearchTotal > archiveSearchPageSize;
+    if (pagination) {
+        pagination.hidden = !shouldShow;
+        pagination.style.display = shouldShow ? '' : 'none';
+    }
+    if (pageInfo) pageInfo.textContent = `第 ${archiveSearchCurrentPage} / ${totalPages} 页`;
+    if (prev) prev.disabled = archiveSearchCurrentPage <= 1;
+    if (next) next.disabled = archiveSearchCurrentPage >= totalPages;
+}
+
+function changeArchiveSearchPage(offset) {
+    const totalPages = Math.max(1, Math.ceil(archiveSearchTotal / archiveSearchPageSize));
+    const nextPage = Math.min(totalPages, Math.max(1, archiveSearchCurrentPage + Number(offset || 0)));
+    if (nextPage === archiveSearchCurrentPage) return;
+    archiveSearchCurrentPage = nextPage;
+    loadArchives();
+}
+window.changeArchiveSearchPage = changeArchiveSearchPage;
+
+function renderArchiveSearchResults() {
+    const tbody = document.getElementById('archiveSearchResultsBody');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+    if (!archiveSearchResults.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-message">没有找到匹配的归档内容</td></tr>';
+        return;
+    }
+    archiveSearchResults.forEach((item, index) => {
+        const tr = document.createElement('tr');
+        const addTextCell = (value, className = '') => {
+            const td = document.createElement('td');
+            if (className) td.className = className;
+            td.textContent = value === null || value === undefined || value === '' ? '-' : String(value);
+            tr.appendChild(td);
+        };
+        addTextCell(item.batch_name || '-');
+        addTextCell(item.batch_created_at ? new Date(item.batch_created_at).toLocaleString() : '-');
+        addTextCell(item.question_wiki_id || item.kb_id || '-');
+
+        const question = document.createElement('td');
+        question.innerHTML = tdRenderExpandableText(`archive-search:${item.archive_record_id || index}:question`, item.question || '-', { showExpandButton: true });
+        tr.appendChild(question);
+        const answer = document.createElement('td');
+        answer.innerHTML = tdRenderExpandableText(`archive-search:${item.archive_record_id || index}:answer`, item.answer || '-', { showExpandButton: true });
+        tr.appendChild(answer);
+        const products = document.createElement('td');
+        const productText = Array.isArray(item.products) ? item.products.join(', ') : (item.products || item.product_name || '-');
+        products.innerHTML = tdRenderExpandableText(`archive-search:${item.archive_record_id || index}:products`, productText, { showExpandButton: true });
+        tr.appendChild(products);
+
+        const actions = document.createElement('td');
+        const viewBatchButton = document.createElement('button');
+        viewBatchButton.type = 'button';
+        viewBatchButton.className = 'kb-mini-action-btn kb-mini-action-btn-icon';
+        viewBatchButton.title = '查看所在批次';
+        viewBatchButton.setAttribute('aria-label', `查看所在批次 ${item.batch_name || ''}`);
+        viewBatchButton.innerHTML = '<i class="fas fa-eye" aria-hidden="true"></i>';
+        viewBatchButton.addEventListener('click', () => {
+            openArchiveRecordsModal(Number(item.batch_id) || 0, String(item.batch_name || ''));
+        });
+        actions.appendChild(viewBatchButton);
+        tr.appendChild(actions);
+        tbody.appendChild(tr);
+    });
+}
 
 function renderArchivesTable() {
     const tbody = document.getElementById('archiveTableBody');
@@ -13012,6 +13193,10 @@ function renderArchivesTable() {
 function resetArchivesFilter() {
     const q = document.getElementById('archiveSearchQ');
     if (q) q.value = '';
+    const status = document.getElementById('archiveSearchStatus');
+    if (status) status.textContent = '';
+    archiveSearchQuery = '';
+    archiveSearchCurrentPage = 1;
     loadArchives();
 }
 window.resetArchivesFilter = resetArchivesFilter;
@@ -16215,11 +16400,14 @@ function buildKBCompareSubmitPayload(draft, selectedFields = null) {
         }).join('\n');
     }
     if (!payload.if_bm25) payload.if_bm25 = 'false';
+    const selectedTagField = (selectedFields || draft?.fields || []).find(field => field?.key === 'kb_tags');
+    if (selectedTagField) payload.kb_tags = __kbParseTagNames(selectedTagField.value || '');
     delete payload.kb_tags_input;
     return payload;
 }
 
-async function syncKBCompareDraftTags(draft, savedWikiId, selectedFields = null) {
+async function syncKBCompareDraftTags(draft, savedWikiId, selectedFields = null, saveResult = null) {
+    if (saveResult?.tags_saved) return;
     const tagField = (selectedFields || draft?.fields || []).find(field => field?.key === 'kb_tags');
     if (!tagField) return;
     const tagNames = __kbParseTagNames(tagField.value || '');
@@ -16269,7 +16457,7 @@ async function submitKBCompareMergeDraft() {
                 throw new Error(saveRes?.message || saveRes?.error || '主记录保存失败');
             }
             savedWikiId = String(saveRes.question_wiki_id || draft.editId || '').trim();
-            await syncKBCompareDraftTags(draft, savedWikiId, selectedChangedFields);
+            await syncKBCompareDraftTags(draft, savedWikiId, selectedChangedFields, saveRes);
         }
 
         let deleteCount = 0;
@@ -17306,7 +17494,7 @@ async function submitKBBatchEdit() {
     });
     const confirmed = await showDangerConfirmModal(
         '批量编辑确认',
-        `将修改 ${ids.length} 条此刻库数据的 ${fieldNames.join('、')}。内容字段变更会写入修改记录，标签调整不会。确认继续？`,
+        `将修改 ${ids.length} 条此刻库数据的 ${fieldNames.join('、')}。所有实际变更（包括标签）都会和修改记录一起保存。确认继续？`,
         '确认批量编辑'
     );
     if (!confirmed) return;
@@ -17322,6 +17510,7 @@ async function submitKBBatchEdit() {
             ids,
             expected_count: ids.length,
             operations,
+            operation_id: window.crypto?.randomUUID ? window.crypto.randomUUID() : `kb-batch-${Date.now()}-${Math.random().toString(16).slice(2)}`,
             change_source: getKbActionChangeSource('知识库管理')
         });
         if (!response?.success) {
@@ -17736,6 +17925,8 @@ let __kbEditReferenceCandidates = [];
 let __kbEditConfirmedReferences = [];
 let __kbEditReferenceTimer = null;
 let __kbEditReferenceRequestSeq = 0;
+let __kbEditReferenceExpanded = false;
+const KB_EDIT_REFERENCE_PREVIEW_COUNT = 2;
 const KB_EDIT_DRAFT_KEY_PREFIX = 'kb_edit_draft_v1:';
 const KB_EDIT_PENDING_SYNC_KEY = 'kb_edit_pending_sync_v1';
 const KB_EDIT_LINK_TYPE_OPTIONS = ['APP内页面', 'url'];
@@ -18605,6 +18796,7 @@ function __kbEditBuildSubmitPayload() {
     }
     const tagsInputEl = document.getElementById('kbEditTagsInput');
     const tagNames = __kbParseTagNames(tagsInputEl?.value);
+    data.kb_tags = tagNames;
 
     try {
         const pcEl = document.getElementById('productCategorySelectInput');
@@ -18746,7 +18938,7 @@ async function __kbEditSyncPendingQueue() {
                 const res = await api('/kb/update', 'POST', item.data || {});
                 if (!res?.success) throw new Error(res?.message || res?.error || '未知错误');
                 const savedWikiId = String(res.question_wiki_id || item?.data?.question_wiki_id || '').trim();
-                if (savedWikiId) {
+                if (savedWikiId && !res.tags_saved) {
                     const tr = await api('/kb/item/tags', 'PUT', {
                         libraryType: 'current',
                         question_wiki_id: savedWikiId,
@@ -18804,16 +18996,14 @@ function __kbEditBindDirtyChecker() {
     const form = document.getElementById('kbEditForm');
     if (!form || form.dataset.dirtyBound === '1') return;
     form.dataset.dirtyBound = '1';
-    form.addEventListener('input', () => {
+    const markTouched = (event) => {
+        if (event.target.id === 'kbEditMappingCategorySelect') return;
         __kbEditTouched = true;
         __kbEditRefreshDirtyState();
         __kbEditScheduleDraftSave();
-    }, true);
-    form.addEventListener('change', () => {
-        __kbEditTouched = true;
-        __kbEditRefreshDirtyState();
-        __kbEditScheduleDraftSave();
-    }, true);
+    };
+    form.addEventListener('input', markTouched, true);
+    form.addEventListener('change', markTouched, true);
 }
 
 function __kbEditFormatListTextarea(value, opts = {}) {
@@ -19123,6 +19313,7 @@ function __kbEditSetReferenceStatus(text, tone = '') {
 function __kbEditRenderReferenceCandidates() {
     const panel = document.getElementById('kbEditReferencePanel');
     const listEl = document.getElementById('kbReferenceCandidates');
+    const toggleBtn = document.getElementById('kbReferenceToggleBtn');
     if (!panel || !listEl) return;
     panel.style.display = __kbEditIsCreateMode ? '' : 'none';
     if (!__kbEditIsCreateMode) return;
@@ -19133,20 +19324,39 @@ function __kbEditRenderReferenceCandidates() {
         ...__kbEditReferenceCandidates,
         ...__kbEditConfirmedReferences.filter(item => !candidateIds.has(String(item?.wiki_id || '').trim())),
     ];
-    listEl.innerHTML = visibleCandidates.map(candidate => {
+    if (visibleCandidates.length <= KB_EDIT_REFERENCE_PREVIEW_COUNT) __kbEditReferenceExpanded = false;
+    const renderedCandidates = __kbEditReferenceExpanded ? visibleCandidates : [
+        ...visibleCandidates.filter(item => selectedIds.has(String(item?.wiki_id || '').trim())),
+        ...visibleCandidates.filter(item => !selectedIds.has(String(item?.wiki_id || '').trim())),
+    ].slice(0, KB_EDIT_REFERENCE_PREVIEW_COUNT);
+    listEl.classList.toggle('is-expanded', __kbEditReferenceExpanded);
+    listEl.innerHTML = renderedCandidates.map(candidate => {
         const wikiId = String(candidate?.wiki_id || '').trim();
         if (!wikiId) return '';
         const isSelected = selectedIds.has(wikiId);
         const context = [candidate.product_category_name, candidate.product_name].filter(Boolean).join(' · ');
+        const reason = candidate.reason || context || '待人工确认';
         return `<article class="kb-reference-candidate${isSelected ? ' is-selected' : ''}">
             <div class="kb-reference-candidate-question">${_escapeHtml(candidate.question || '未记录问题内容')}</div>
             <div class="kb-reference-candidate-answer">${_escapeHtml(candidate.answer_excerpt || candidate.answer || '未记录答案内容')}</div>
             <div class="kb-reference-candidate-footer">
-                <span class="kb-reference-candidate-reason">${_escapeHtml(candidate.reason || context || '待人工确认')}</span>
-                <button type="button" class="action-btn btn-sm" data-reference-id="${_escapeAttr(wikiId)}" onclick="kbToggleReferenceCandidate(this.dataset.referenceId)">${isSelected ? '取消引用' : '确认引用'}</button>
+                <span class="kb-reference-candidate-reason" title="${_escapeAttr(reason)}">${_escapeHtml(reason)}</span>
+                <button type="button" class="action-btn btn-sm" data-reference-id="${_escapeAttr(wikiId)}" aria-pressed="${isSelected}" onclick="kbToggleReferenceCandidate(this.dataset.referenceId)">${isSelected ? '取消引用' : '确认引用'}</button>
             </div>
         </article>`;
     }).join('');
+    if (toggleBtn) {
+        const hasOverflow = visibleCandidates.length > KB_EDIT_REFERENCE_PREVIEW_COUNT;
+        toggleBtn.hidden = !hasOverflow;
+        toggleBtn.textContent = __kbEditReferenceExpanded ? '收起建议' : `展开全部（共 ${visibleCandidates.length} 条）`;
+        toggleBtn.setAttribute('aria-expanded', String(__kbEditReferenceExpanded && hasOverflow));
+    }
+}
+
+function kbToggleReferenceCandidates() {
+    if (!__kbEditIsCreateMode) return;
+    __kbEditReferenceExpanded = !__kbEditReferenceExpanded;
+    __kbEditRenderReferenceCandidates();
 }
 
 function __kbEditResetReferenceSuggestions() {
@@ -19157,6 +19367,7 @@ function __kbEditResetReferenceSuggestions() {
     __kbEditReferenceRequestSeq += 1;
     __kbEditReferenceCandidates = [];
     __kbEditConfirmedReferences = [];
+    __kbEditReferenceExpanded = false;
     __kbEditRenderReferenceCandidates();
     __kbEditSetReferenceStatus('填写问题或答案后，系统会推荐可能相关的已有知识。');
 }
@@ -19243,6 +19454,7 @@ function kbToggleReferenceCandidate(wikiId) {
 }
 
 window.kbRefreshReferenceCandidates = kbRefreshReferenceCandidates;
+window.kbToggleReferenceCandidates = kbToggleReferenceCandidates;
 window.kbToggleReferenceCandidate = kbToggleReferenceCandidate;
 
 async function __kbEditLoadPendingActivity(wikiId) {
@@ -19281,6 +19493,7 @@ async function openKBEditModal(id = null, options = {}) {
     kbLoadClipboardSession();
 
     form.reset();
+    renderKBEditMappingPicker(true);
     __kbEditAutoProductCategories = null;
     document.getElementById('kbEditReleaseOptions')?.classList.add('d-none');
     if (document.getElementById('kbEditEffectMode')) document.getElementById('kbEditEffectMode').value = 'immediate';
@@ -19419,6 +19632,7 @@ async function openKBEditModal(id = null, options = {}) {
     __kbEditSyncAnswerType();
     __kbEditCaptureInitialState(!id);
     await __kbEditRefreshReleaseOptionsVisibility();
+    if (seq !== __kbEditOpenSeq || !modal.classList.contains('is-open')) return;
     const draft = __kbEditReadDraft(__kbEditDraftContextId);
     if (draft?.digest) {
         const savedText = __kbEditFormatTime(draft.savedAt);
@@ -19434,6 +19648,7 @@ async function openKBEditModal(id = null, options = {}) {
     } else {
         __kbEditSetDraftStatus('clean');
     }
+    renderKBEditMappingPicker();
     __kbEditRenderPreview();
     __kbEditScheduleTopReset();
 }
@@ -21670,7 +21885,7 @@ async function saveKBItem() {
             modLogOk: typeof res.mod_log_ok === 'boolean' ? res.mod_log_ok : undefined,
             warning: String(res.warning || '').trim(),
         });
-        if (savedWikiId && !res.pending_saved && tagsChanged) {
+        if (savedWikiId && !res.pending_saved && tagsChanged && !res.tags_saved) {
             try {
                 const tr = await api('/kb/item/tags', 'PUT', {
                     libraryType: 'current',
@@ -21694,7 +21909,7 @@ async function saveKBItem() {
         }
 
         if (res.no_change) {
-            showToast('未检测到字段变化，无需保存内容，但已尝试更新标签');
+            showToast('未检测到字段变化，标签已同步');
         } else {
             openFeedbackModal('保存成功', '当前知识库条目已保存。');
         }

@@ -323,11 +323,18 @@ def test_pending_model_association_snapshot_preserves_existing_models():
 
 def test_release_materialization_promotes_pending_matrix_association():
     class Cursor:
-        def execute(self, sql, _params=None):
+        def execute(self, sql, params=None):
             self.sql = sql
+            self.params = params or []
 
         def fetchall(self):
             if 'information_schema.columns' in self.sql:
+                if self.params and self.params[0] == 'knowledge_base_modifications':
+                    return [{'column_name': name, 'udt_name': 'text'} for name in (
+                        'kb_id', 'question_wiki_id', 'record_scope', 'change_type',
+                        'modifier', 'modification_time', 'operation_id', 'change_meta',
+                        'release_status', 'migration_batch_id', 'source_module',
+                    )]
                 return [{'column_name': 'migration_batch_id'}]
             if 'SELECT product_name FROM public.product_matrix' in self.sql:
                 return [{'product_name': 'G10S Pro'}, {'product_name': 'G20S'}]
@@ -377,11 +384,18 @@ def test_release_materialization_promotes_pending_matrix_association():
 
 def test_release_materialization_removes_cancelled_association_from_v1_only():
     class Cursor:
-        def execute(self, sql, _params=None):
+        def execute(self, sql, params=None):
             self.sql = sql
+            self.params = params or []
 
         def fetchall(self):
             if 'information_schema.columns' in self.sql:
+                if self.params and self.params[0] == 'knowledge_base_modifications':
+                    return [{'column_name': name, 'udt_name': 'text'} for name in (
+                        'kb_id', 'question_wiki_id', 'record_scope', 'change_type',
+                        'modifier', 'modification_time', 'operation_id', 'change_meta',
+                        'release_status', 'migration_batch_id', 'source_module',
+                    )]
                 return [{'column_name': 'migration_batch_id'}]
             if 'SELECT product_name FROM public.product_matrix' in self.sql:
                 return [{'product_name': 'G10S Pro'}, {'product_name': 'P30 Member'}]
@@ -579,3 +593,30 @@ def test_pending_kb_content_appears_in_pending_ledger_then_formal_log_after_rele
     assert published['ok'] is True
     assert {row['kb_id'] for row in formal_records} == {'KB-PENDING-1', 'KB-PENDING-2'}
     assert {row['model_id'] for row in formal_records} == {'PENDING-MODEL'}
+
+
+def test_release_projection_rejects_missing_required_audit_columns():
+    class Cursor:
+        def execute(self, sql, params=None):
+            self.sql = sql
+            self.params = params or []
+
+        def fetchall(self):
+            if 'information_schema.columns' in self.sql:
+                return [{'column_name': 'kb_id', 'udt_name': 'text'},
+                        {'column_name': 'change_type', 'udt_name': 'text'}]
+            return []
+
+    try:
+        new_product_release.PostgresReleaseRepository._insert_required_kb_modification(
+            Cursor(),
+            {
+                'kb_id': 'KB-1', 'question_wiki_id': 'KB-1', 'record_scope': 'formal',
+                'change_type': 'edit', 'modifier': 'admin', 'modification_time': 'now',
+                'operation_id': 'release-op-1', 'change_meta': {},
+            },
+        )
+    except new_product_release.RepositoryUnavailable as exc:
+        assert 'question_wiki_id' in str(exc)
+    else:
+        raise AssertionError('release writes must roll back when required audit columns are missing')
