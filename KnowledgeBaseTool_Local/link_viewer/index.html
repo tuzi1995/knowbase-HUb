@@ -10,7 +10,7 @@
   
   <!-- 原有样式 -->
   <link rel="stylesheet" href="styles.css?v=68">
-  <link rel="stylesheet" href="extra_styles.css?v=124">
+  <link rel="stylesheet" href="extra_styles.css?v=125">
   <!-- 滚动性能优化 -->
   <link rel="stylesheet" href="scroll-performance.css?v=4">
   <!-- 加载状态提示样式 -->
@@ -538,8 +538,15 @@
                     <div class="gov-filter-field">
                         <input type="text" id="answerSearch" class="input-modern" placeholder="搜索答案...">
                     </div>
-                    <div class="gov-filter-field">
+                    <div class="gov-filter-field kb-product-search-field">
                         <input type="text" id="productNameSearch" class="input-modern" placeholder="产品名称...">
+                        <select id="productMatchMode" class="input-modern" aria-label="多型号匹配方式" title="选择多个型号时的匹配方式">
+                            <option value="any">包含任一</option>
+                            <option value="all">都包含</option>
+                        </select>
+                    </div>
+                    <div class="gov-filter-field">
+                        <input type="text" id="answerTypeSearch" class="input-modern" placeholder="搜索答案类型..." aria-label="搜索答案类型">
                     </div>
                     <div class="gov-filter-field">
                         <input type="text" id="urlSearch" class="input-modern" placeholder="搜索URL...">
@@ -3637,7 +3644,21 @@
         <button type="button" id="kbImageLinkSearchClear" class="kb-picker-clear" onclick="clearKBImageLinkSearch()" aria-label="清空搜索" hidden><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></svg></button>
       </div>
       <select id="kbImageLinkType" aria-label="素材类型" disabled><option value="image">仅图片</option><option value="video">仅视频</option></select>
-      <select id="kbImageLinkTag" aria-label="素材标签" onchange="loadKBImageLinkPickerPage(1)"><option value="">全部标签</option></select>
+      <div class="kb-picker-tag-select" id="kbImageLinkTagSelect">
+        <input type="hidden" id="kbImageLinkTag" value="">
+        <button type="button" class="kb-picker-tag-trigger" id="kbImageLinkTagTrigger" aria-label="素材标签" aria-haspopup="listbox" aria-expanded="false" aria-controls="kbImageLinkTagDropdown" onclick="toggleKBImageLinkTagDropdown()" onkeydown="handleKBImageLinkTagTriggerKeydown(event)">
+          <span id="kbImageLinkTagValue">全部标签</span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div class="kb-picker-tag-dropdown" id="kbImageLinkTagDropdown" hidden>
+          <div class="kb-picker-tag-search">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+            <input id="kbImageLinkTagSearch" type="search" placeholder="搜索标签" autocomplete="off" aria-label="搜索素材标签" aria-controls="kbImageLinkTagOptions" oninput="renderKBImageLinkTagOptions()" onkeydown="handleKBImageLinkTagSearchKeydown(event)">
+          </div>
+          <div class="kb-picker-tag-options" id="kbImageLinkTagOptions" role="listbox" aria-label="素材标签选项"></div>
+          <div class="kb-picker-tag-empty" id="kbImageLinkTagEmpty" hidden>无匹配标签</div>
+        </div>
+      </div>
     </div>
     <div class="kb-image-link-picker-summary">
       <span id="kbImageLinkPickerStatus" role="status" aria-live="polite">正在加载素材</span>
@@ -4661,7 +4682,7 @@ G10 系列: G10S, G10S Pro"></textarea>
     </div>
 
     <script src="comparison_matrix.js?v=10"></script>
-<script src="app_v8.js?v=2026112701"></script>
+<script src="app_v8.js?v=2026120201"></script>
 
   <!-- Outside the scrolling filter row so the dropdown is never clipped. -->
   <div id="kbTagFilterDropdown" class="kb-tag-filter-dropdown" role="dialog" aria-labelledby="kbTagFilterTitle" hidden>

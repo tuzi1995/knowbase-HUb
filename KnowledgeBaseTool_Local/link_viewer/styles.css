@@ -7520,7 +7520,7 @@ button[type="submit"],
 
 .kb-filter-search-row {
   display: grid !important;
-  grid-template-columns: minmax(78px, 0.58fr) minmax(150px, 1.18fr) minmax(150px, 1.18fr) minmax(150px, 1.18fr) minmax(120px, 0.9fr) minmax(140px, 1fr);
+  grid-template-columns: minmax(78px, 0.58fr) minmax(150px, 1.18fr) minmax(150px, 1.18fr) minmax(150px, 1.18fr) minmax(170px, 1fr) minmax(80px, 0.45fr) minmax(140px, 1fr);
   gap: 8px !important;
   align-items: center !important;
   margin: 0 !important;
@@ -7529,6 +7529,19 @@ button[type="submit"],
 .kb-filter-search-row .gov-filter-field {
   min-width: 0 !important;
   flex: initial !important;
+}
+
+.kb-product-search-field {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) 88px;
+  gap: 4px;
+  align-items: center;
+}
+
+.kb-product-search-field select.input-modern {
+  min-width: 0 !important;
+  padding: 5px 4px !important;
+  font-size: 11px !important;
 }
 
 .kb-filter-search-row .input-modern {
@@ -9030,7 +9043,7 @@ main {
 }
 
 .kb-filter-search-row {
-  grid-template-columns: minmax(72px, 0.55fr) minmax(116px, 1fr) minmax(124px, 1.08fr) minmax(116px, 1fr) minmax(104px, 0.9fr) minmax(112px, 0.95fr) !important;
+  grid-template-columns: minmax(72px, 0.55fr) minmax(116px, 1fr) minmax(124px, 1.08fr) minmax(116px, 1fr) minmax(88px, 0.6fr) minmax(72px, 0.45fr) minmax(112px, 0.95fr) !important;
   gap: 7px !important;
 }
 
@@ -9091,6 +9104,156 @@ main {
 #kbView .kb-tag-filter-inline #kbTagFilterBtn {
   height: 30px !important;
   min-height: 30px !important;
+}
+
+.kb-search-multiselect {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.kb-filter-search-row .kb-search-multiselect-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 26px !important;
+}
+
+/* Override the generic .gov-filter-field button min-height (48px). */
+.kb-filter-search-row .kb-search-multiselect-toggle {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  width: 20px;
+  min-width: 20px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  transform: translateY(-50%);
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #64748b;
+  cursor: pointer;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.kb-filter-search-row .kb-search-multiselect-toggle:hover,
+.kb-filter-search-row .kb-search-multiselect-toggle:focus-visible {
+  background: #f1f5f9;
+  color: #1d4ed8;
+  outline: none;
+}
+
+.kb-search-multiselect-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 2px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 9px;
+  line-height: 12px;
+}
+
+.kb-search-multiselect-panel {
+  position: fixed;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 7px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+  color: #334155;
+  font-size: 12px;
+}
+
+.kb-search-multiselect-panel[hidden] {
+  display: none !important;
+}
+
+.kb-search-multiselect-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 3px 7px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.kb-search-multiselect-summary {
+  color: #475569;
+  font-weight: 600;
+}
+
+.kb-search-multiselect-clear {
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: #2563eb;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.kb-search-multiselect-clear:disabled {
+  color: #94a3b8;
+  cursor: default;
+}
+
+.kb-search-multiselect-options {
+  min-height: 30px;
+  overflow-y: auto;
+  padding: 4px 0;
+}
+
+.kb-search-multiselect-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.kb-search-multiselect-option:hover {
+  background: #eff6ff;
+}
+
+.kb-search-multiselect-option input {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: #2563eb;
+}
+
+.kb-search-multiselect-empty,
+.kb-search-multiselect-hint {
+  padding: 8px 6px;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+
+.kb-search-multiselect-hint {
+  padding: 6px 3px 1px;
+  border-top: 1px solid #e2e8f0;
+  font-size: 11px;
 }
 
 @media (max-width: 900px) {

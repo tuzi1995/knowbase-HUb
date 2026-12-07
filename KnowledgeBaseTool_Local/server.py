@@ -6095,7 +6095,14 @@ def get_kb_data():
     question_search = request.args.get('question')
     similar_question_search = request.args.get('similar_question')
     answer_search = request.args.get('answer')
+    answer_type_search = request.args.get('answer_type')
     product_search = request.args.get('product')
+    product_match_mode = str(request.args.get('product_match_mode') or 'any').strip().lower()
+    if product_match_mode not in {'any', 'all'}:
+        product_match_mode = 'any'
+    request.environ['kb.product_match_mode'] = product_match_mode
+    selected_answer_types = _kb_parse_selected_values(request.args.get('answer_type_values'))
+    selected_products = _kb_parse_selected_values(request.args.get('product_values'))
     url_search = request.args.get('url')
     product_category_search = request.args.get('product_categories') or request.args.get('product_category')
     tag_names_search = request.args.get('tagNames') or request.args.get('tag_names') or ''
@@ -6153,6 +6160,7 @@ def get_kb_data():
             seen = set()
             ids = [x for x in ids if not (x in seen or seen.add(x))]
 
+    python_filter_products = []
     if ids:
         id_field = 'question_wiki_id'
         all_numeric = True
@@ -6167,6 +6175,7 @@ def get_kb_data():
             in_list = ','.join(quoted)
         filters[id_field] = f"in.({in_list})"
     else:
+        python_filter_products = selected_products
         if id_search:
             filters['question_wiki_id'] = f"ilike.*{id_search}*"
         if question_search:
@@ -6177,7 +6186,11 @@ def get_kb_data():
             pass
         if answer_search:
             filters['answer'] = f"ilike.*{answer_search}*"
-        if product_search:
+        if selected_answer_types:
+            filters['answer_type'] = _postgrest_in_str(selected_answer_types)
+        elif answer_type_search:
+            filters['answer_type'] = f"ilike.*{answer_type_search}*"
+        if product_search and not python_filter_products:
             filters['product_name'] = f"ilike.*{product_search}*"
     
     or_clauses = []
@@ -6355,7 +6368,7 @@ def get_kb_data():
 
         # 有相似问题关键词时，改用 Python 层过滤，避免 JSONB + ilike 的兼容问题导致“暂无数据”。
         # 只要传了 similar_question（非空），就强制走这条分支并返回 debug_similar（避免前端拿到 array 而无法诊断）。
-        if want_similar_debug or mapping_category:
+        if want_similar_debug or mapping_category or python_filter_products:
             data_all = client.select_all(
                 table_name,
                 order_by=sort_by,
@@ -6378,6 +6391,8 @@ def get_kb_data():
                 filtered = list(data_all or [])
             if python_filter_categories:
                 filtered = [r for r in filtered if _matches_category_filter(r, python_filter_categories)]
+            if python_filter_products:
+                filtered = [r for r in filtered if _kb_matches_selected_products(r, python_filter_products)]
             if mapping_category:
                 mapping_index = _build_kb_mapping_tag_index(mapping_config)
                 filtered = [
@@ -7092,6 +7107,22 @@ def _normalize_mod_diff_value(v):
     except Exception:
         return v
 
+def _normalize_similar_questions_diff_value(v):
+    """Compare similar questions as an unordered list while retaining duplicates."""
+    if isinstance(v, list):
+        cleaned = [str(item).strip() for item in v if item is not None]
+        return sorted(item for item in cleaned if item and item.lower() != 'null')
+    if isinstance(v, str):
+        text = v.strip()
+        if text.startswith('[') and text.endswith(']'):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    return _normalize_similar_questions_diff_value(parsed)
+            except Exception:
+                pass
+    return _normalize_mod_diff_value(v)
+
 def _export_mod_bool_text(v):
     if v is True:
         return '是'
@@ -7284,6 +7315,11 @@ def _compute_mod_changed_fields(before_obj, after_obj):
             # formatting details and must not create modification records.
             b = _normalize_product_names_for_current(before_value)
             a = _normalize_product_names_for_current(after_value)
+        elif k == 'similar_questions':
+            # Removing one copy of a duplicate is a real cleanup and must be
+            # recorded even though set-style normalization would hide it.
+            b = _normalize_similar_questions_diff_value(before_value)
+            a = _normalize_similar_questions_diff_value(after_value)
         else:
             b = _normalize_mod_diff_value(before_value)
             a = _normalize_mod_diff_value(after_value)
@@ -7319,6 +7355,74 @@ def _postgrest_in_str(values):
         return None
     inner = ",".join([json.dumps(v, ensure_ascii=False) for v in cleaned])
     return f"in.({inner})"
+
+
+def _kb_parse_selected_values(raw):
+    """Parse the JSON array used by the searchable KB filter controls."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        parsed = raw
+    else:
+        text = str(raw).strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    values = []
+    seen = set()
+    for value in parsed:
+        if isinstance(value, (dict, list, tuple)):
+            continue
+        text = str(value or '').strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            values.append(text)
+    return values
+
+
+def _kb_product_tokens(value):
+    """Return normalized individual model names from a KB product field."""
+    if value is None:
+        return set()
+    if isinstance(value, (list, tuple, set)):
+        raw_values = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return set()
+        try:
+            decoded = json.loads(text)
+        except (TypeError, ValueError):
+            decoded = None
+        raw_values = decoded if isinstance(decoded, list) else re.split(r'[,，\r\n]+', text)
+    return {
+        str(item or '').strip().casefold()
+        for item in raw_values
+        if str(item or '').strip()
+    }
+
+
+def _kb_matches_selected_products(row, selected_values):
+    if not selected_values:
+        return True
+    if not isinstance(row, dict):
+        return False
+    actual = _kb_product_tokens(row.get('product_name'))
+    wanted = {
+        str(value or '').strip().casefold()
+        for value in selected_values
+        if str(value or '').strip()
+    }
+    mode = str(request.environ.get('kb.product_match_mode') or request.args.get('product_match_mode') or 'any').strip().lower()
+    if mode == 'all':
+        return bool(wanted) and wanted.issubset(actual)
+    return bool(actual & wanted)
 
 
 _KB_BATCH_LIST_FIELDS = {
@@ -8308,8 +8412,6 @@ def update_kb_item():
                     'message': f'未找到待编辑记录（question_wiki_id={kb_id}），已阻止保存以避免产生无效修改记录。'
                 }), 404
 
-            if before_row.get('review_status') == 'deleting':
-                return jsonify({'success': False, 'message': '这条知识正在删除，不能修改。'}), 409
             if has_requested_tags:
                 before_tags = _kb_batch_fetch_tags_by_id(client, [kb_id]).get(kb_id, [])
 
@@ -8632,11 +8734,6 @@ def batch_update_kb_items():
                 'message': '部分选中记录已不存在，请刷新后重试',
                 'missing_ids': missing_ids
             }), 404
-
-        deleting_ids = [wiki_id for wiki_id in ids if rows_by_id[wiki_id].get('review_status') == 'deleting']
-        if deleting_ids:
-            return jsonify({'success': False, 'message': '选中记录中有正在删除的知识，无法批量修改。',
-                            'deleting_ids': deleting_ids}), 409
 
         tags_by_id = _kb_batch_fetch_tags_by_id(client, ids)
         operation_time = _now_iso_with_tz()
@@ -18483,6 +18580,10 @@ def kb_data_v2():
     if answer_search:
         filters['answer'] = f"ilike.*{answer_search}*"
 
+    answer_type_search = request.args.get('answer_type')
+    if answer_type_search:
+        filters['answer_type'] = f"ilike.*{answer_type_search}*"
+
     if or_clauses:
         filters['or'] = f"({','.join(or_clauses)})"
 
@@ -18549,7 +18650,12 @@ def kb_export():
 
     # Product Search
     product_search = request.args.get('product') or request.args.get('productName')
-    if product_search:
+    selected_products = _kb_parse_selected_values(request.args.get('product_values'))
+    product_match_mode = str(request.args.get('product_match_mode') or 'any').strip().lower()
+    if product_match_mode not in {'any', 'all'}:
+        product_match_mode = 'any'
+    request.environ['kb.product_match_mode'] = product_match_mode
+    if product_search and not selected_products:
         filters['product_name'] = f"ilike.*{product_search}*"
 
     # Keyword
@@ -18564,6 +18670,13 @@ def kb_export():
     answer_search = request.args.get('answer')
     if answer_search:
         filters['answer'] = f"ilike.*{answer_search}*"
+
+    answer_type_search = request.args.get('answer_type')
+    selected_answer_types = _kb_parse_selected_values(request.args.get('answer_type_values'))
+    if selected_answer_types:
+        filters['answer_type'] = _postgrest_in_str(selected_answer_types)
+    elif answer_type_search:
+        filters['answer_type'] = f"ilike.*{answer_type_search}*"
         
     # Review Status (Added for consistency with kb_data)
     review_status_search = request.args.get('review_status')
@@ -18584,8 +18697,16 @@ def kb_export():
         sort_by = 'question_wiki_id' if 'knowledge_base_v1' in table else 'id'
 
     try:
-        # Fetch data
-        all_data = client.select_all(table, filters, order_by=sort_by, order_dir=sort_dir, columns=columns)
+        # Product selections are matched as complete model names after fetching,
+        # because one KB row can contain several comma-separated products.
+        query_columns = columns
+        if selected_products and columns_param:
+            requested_columns = [c.strip() for c in columns_param.split(',') if c.strip()]
+            if 'product_name' not in requested_columns:
+                query_columns = ','.join(requested_columns + ['product_name'])
+        all_data = client.select_all(table, filters, order_by=sort_by, order_dir=sort_dir, columns=query_columns)
+        if selected_products:
+            all_data = [row for row in (all_data or []) if _kb_matches_selected_products(row, selected_products)]
         
         # Convert to DataFrame
         df = pd.DataFrame(all_data)
@@ -21715,6 +21836,8 @@ def sm_submit():
     client = get_supabase_client()
     if not client:
         return jsonify({'success': False, 'message': '本地主库未配置'}), 500
+    if (error := _kb_revision_client_error(client)) is not None:
+        return error
 
     success_count = 0
     failures = []
@@ -21761,7 +21884,10 @@ def sm_submit():
         return s
 
     for idx, it in enumerate(items):
+        item_transaction_started = False
         try:
+            client.begin_kb_revision_transaction()
+            item_transaction_started = True
             item = it if isinstance(it, dict) else {}
             faq = item.get('faq') if isinstance(item.get('faq'), dict) else {}
             question = str(faq.get('question') or '').strip()
@@ -21792,7 +21918,8 @@ def sm_submit():
                     'question': question,
                     'answer': answer,
                     'product_name': ", ".join(models_norm),
-                    'review_status': 'unadjusted',
+                    'review_status': 'creating',
+                    'content_version': 1,
                     'update_time': now_iso
                 }
                 qt = str(other_info.get('question_type') or '').strip()
@@ -21828,6 +21955,12 @@ def sm_submit():
                 mod_rec['modifier'] = current_user.username if current_user.is_authenticated else 'system'
                 mod_rec['modification_time'] = now_iso
                 mod_rec['change_type'] = 'create'
+                mod_rec['source_module'] = '智能映射'
+                mod_rec['source_code'] = 'knowledge_base'
+                mod_rec['record_source'] = 'knowledge_base'
+                mod_rec['record_scope'] = 'formal'
+                mod_rec['base_version'] = 0
+                mod_rec['committed_version'] = 1
                 before_obj = None
                 after_obj = _snapshot_mod_fields(payload)
                 changed_fields = _compute_mod_changed_fields(before_obj, after_obj)
@@ -21845,7 +21978,7 @@ def sm_submit():
                 if table == 'knowledge_base_v1':
                     # 转换数组字段为 JSON 字符串
                     _convert_array_fields_to_json(mod_rec)
-                    
+                    _require_kb_write_response(client.insert('knowledge_base_v1', payload), '智能映射新增知识')
                     resp = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', mod_rec)
                     if not resp or getattr(resp, 'status_code', 500) >= 400:
                         raise ValueError((getattr(resp, 'text', '') or '').strip() or '写入修改记录失败')
@@ -21856,7 +21989,7 @@ def sm_submit():
                     page=1,
                     page_size=1,
                     filters={'question_wiki_id': f"eq.{kb_id}"},
-                    columns='question_wiki_id,question,answer,product_name,question_type,answer_type,if_bm25,similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,link_type,link_url,update_time'
+                    columns='question_wiki_id,question,answer,product_name,question_type,answer_type,if_bm25,similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,link_type,link_url,update_time,content_version,review_status'
                 )
                 if before_resp.status_code in (200, 206):
                     rows = before_resp.json() or []
@@ -21880,8 +22013,11 @@ def sm_submit():
                     'answer': target_a,
                     'product_name': ", ".join(merged),
                     'review_status': 'modifying',
+                    'content_version': int(before_row.get('content_version') or 1) + 1,
                     'update_time': now_iso
                 }
+                if before_row.get('review_status') == 'creating':
+                    payload['review_status'] = 'creating'
                 qt = str(other_info.get('question_type') or '').strip()
                 if qt:
                     payload['question_type'] = qt
@@ -21922,6 +22058,12 @@ def sm_submit():
                 mod_rec['modifier'] = current_user.username if current_user.is_authenticated else 'system'
                 mod_rec['modification_time'] = now_iso
                 mod_rec['change_type'] = 'edit'
+                mod_rec['source_module'] = '智能映射'
+                mod_rec['source_code'] = 'knowledge_base'
+                mod_rec['record_source'] = 'knowledge_base'
+                mod_rec['record_scope'] = 'formal'
+                mod_rec['base_version'] = int(before_row.get('content_version') or 1)
+                mod_rec['committed_version'] = payload['content_version']
                 _attach_change_meta(mod_rec, {
                     'source': '智能映射',
                     'operation_id': operation_id,
@@ -21938,15 +22080,30 @@ def sm_submit():
                 if table == 'knowledge_base_v1':
                     # 转换数组字段为 JSON 字符串
                     _convert_array_fields_to_json(mod_rec)
-                    
+                    update_response = _require_kb_write_response(client.update(
+                        'knowledge_base_v1', payload,
+                        {'question_wiki_id': f'eq.{kb_id}',
+                         'content_version': f"eq.{payload['content_version'] - 1}"},
+                        returning=True,
+                    ), '智能映射修改知识')
+                    if len(update_response.json() or []) != 1:
+                        raise ValueError('知识内容已被其他操作修改，请重新加载后再提交智能映射。')
                     resp = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', mod_rec)
                     if not resp or getattr(resp, 'status_code', 500) >= 400:
                         raise ValueError((getattr(resp, 'text', '') or '').strip() or '写入修改记录失败')
 
+            client.commit_deferred_transaction()
+            item_transaction_started = False
             success_count += 1
         except Exception as e:
+            if item_transaction_started:
+                try:
+                    client.rollback_deferred_transaction()
+                except Exception:
+                    pass
             failures.append({'index': idx, 'message': str(e)})
 
+    _finish_kb_revision_write(client)
     return jsonify({
         'success': True,
         'success_count': success_count,
@@ -23560,7 +23717,7 @@ def submit_matrix_changes():
     # Otherwise a blocked or stale clone batch could be committed remotely and
     # only then receive a 409 response from this process.
     unified_remote = None
-    if is_supabase_matrix_enabled() and formal_changes and not pending_changes:
+    if is_supabase_matrix_enabled() and formal_changes:
         remote_client = get_supabase_client()
         if remote_client:
             try:
@@ -23787,7 +23944,7 @@ def submit_matrix_changes():
         _mark_ready_clone_review_batches_submitted()
         db.session.commit()
 
-        if is_supabase_matrix_enabled() and not unified_remote:
+        if is_supabase_matrix_enabled() and (not unified_remote or pending_changes):
             try:
                 client = get_supabase_client()
                 if client:
@@ -23833,6 +23990,8 @@ def submit_matrix_changes():
                     for row in submitted_matrix_rows:
                         row_model = str(row.product_name or '').strip()
                         row_release_status = release_status_by_model[row_model]
+                        if unified_remote and row_release_status != 'pending_release':
+                            continue
                         matrix_payload.append({
                             'question_wiki_id': str(row.question_wiki_id or '').strip(),
                             'product_name': str(row.product_name or '').strip(),

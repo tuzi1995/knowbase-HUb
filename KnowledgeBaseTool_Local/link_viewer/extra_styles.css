@@ -10206,6 +10206,7 @@ textarea {
 
 #kbEditModal .kb-reference-candidates {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 6px;
     margin-top: 8px;
 }
@@ -10228,6 +10229,7 @@ textarea {
     font-size: 13px;
     font-weight: 600;
     line-height: 1.4;
+    overflow-wrap: anywhere;
 }
 
 #kbEditModal .kb-reference-candidates:not(.is-expanded) .kb-reference-candidate-question {
@@ -10253,6 +10255,7 @@ textarea {
 
 #kbEditModal .kb-reference-candidate-footer {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -10260,6 +10263,7 @@ textarea {
 }
 
 #kbEditModal .kb-reference-candidate-reason {
+    flex: 1 1 10rem;
     min-width: 0;
     overflow: hidden;
     color: #267044;
@@ -13167,6 +13171,24 @@ main:has(#productManagerView.is-active-view) #mainContent {
 #kbImageLinkPickerDialog select { appearance: none; background: var(--picker-surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2386909C' stroke-width='2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center; border: 1px solid var(--picker-line); border-radius: 8px; box-shadow: none; color: var(--picker-ink); flex: 0 0 140px; height: 36px; line-height: normal; margin: 0; min-width: 0; padding: 0 30px 0 12px; text-overflow: ellipsis; width: 140px; }
 #kbImageLinkPickerDialog select:disabled { background-image: none; color: var(--picker-secondary); cursor: default; opacity: 1; padding-right: 12px; }
 #kbImageLinkPickerDialog select:hover { border-color: #c9cdd4; }
+#kbImageLinkPickerDialog .kb-picker-tag-select { flex: 0 0 140px; min-width: 0; position: relative; width: 140px; }
+#kbImageLinkPickerDialog .kb-picker-tag-trigger { align-items: center; background: var(--picker-surface); border: 1px solid var(--picker-line); border-radius: 8px; color: var(--picker-ink); display: flex; gap: 8px; height: 36px; justify-content: space-between; margin: 0; padding: 0 10px 0 12px; width: 100%; }
+#kbImageLinkPickerDialog .kb-picker-tag-trigger:hover, #kbImageLinkPickerDialog .kb-picker-tag-trigger[aria-expanded="true"] { border-color: var(--picker-brand); }
+#kbImageLinkPickerDialog .kb-picker-tag-trigger > span { flex: 1; min-width: 0; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+#kbImageLinkPickerDialog .kb-picker-tag-trigger > svg { color: var(--picker-muted); transition: transform .15s ease; }
+#kbImageLinkPickerDialog .kb-picker-tag-trigger[aria-expanded="true"] > svg { transform: rotate(180deg); }
+#kbImageLinkPickerDialog .kb-picker-tag-dropdown { background: var(--picker-surface); border: 1px solid var(--picker-line); border-radius: 10px; box-shadow: 0 8px 24px rgba(29,33,41,.16); overflow: hidden; position: absolute; right: 0; top: calc(100% + 6px); width: min(260px, calc(100vw - 24px)); z-index: 30; }
+#kbImageLinkPickerDialog .kb-picker-tag-search { align-items: center; border-bottom: 1px solid var(--picker-line-soft); color: var(--picker-muted); display: flex; gap: 8px; height: 42px; padding: 0 12px; }
+#kbImageLinkPickerDialog .kb-picker-tag-search:focus-within { color: var(--picker-brand); }
+#kbImageLinkPickerDialog .kb-picker-tag-search input { background: transparent; border: 0; border-radius: 0; box-shadow: none; color: var(--picker-ink); flex: 1; height: 100%; margin: 0; min-height: 0; min-width: 0; outline: none; padding: 0; width: 100%; }
+#kbImageLinkPickerDialog .kb-picker-tag-search input::placeholder { color: var(--picker-muted); }
+#kbImageLinkPickerDialog .kb-picker-tag-search input::-webkit-search-cancel-button { appearance: none; }
+#kbImageLinkPickerDialog .kb-picker-tag-options { max-height: min(280px, 40dvh); overflow: auto; overscroll-behavior: contain; padding: 6px; }
+#kbImageLinkPickerDialog .kb-picker-tag-option { background: transparent; border: 0; border-radius: 6px; color: var(--picker-secondary); display: block; height: 36px; overflow: hidden; padding: 0 30px 0 10px; position: relative; text-align: left; text-overflow: ellipsis; white-space: nowrap; width: 100%; }
+#kbImageLinkPickerDialog .kb-picker-tag-option:hover, #kbImageLinkPickerDialog .kb-picker-tag-option.is-active { background: var(--picker-hover); color: var(--picker-ink); }
+#kbImageLinkPickerDialog .kb-picker-tag-option.is-selected { background: var(--picker-brand-weak); color: var(--picker-brand); font-weight: 600; }
+#kbImageLinkPickerDialog .kb-picker-tag-option.is-selected::after { content: '✓'; font-size: 15px; font-weight: 600; position: absolute; right: 10px; top: 6px; }
+#kbImageLinkPickerDialog .kb-picker-tag-empty { color: var(--picker-muted); padding: 24px 12px; text-align: center; }
 #kbImageLinkPickerDialog .kb-image-link-picker-summary { align-items: center; border-bottom: 1px solid var(--picker-line-soft); color: var(--picker-secondary); display: flex; flex: 0 0 auto; gap: 10px; justify-content: space-between; min-height: 44px; padding: 0 18px 12px; }
 #kbImageLinkPickerDialog .kb-picker-sort { background-color: transparent; border-color: transparent; border-radius: 6px; color: var(--picker-secondary); flex: 0 0 auto; height: 28px; padding-left: 6px; width: 100px; }
 #kbImageLinkPickerDialog .kb-picker-sort:hover { background-color: var(--picker-hover); border-color: transparent; }
@@ -13230,6 +13252,7 @@ main:has(#productManagerView.is-active-view) #mainContent {
   #kbImageLinkPickerDialog .kb-image-link-picker-filters { flex-wrap: wrap; }
   #kbImageLinkPickerDialog .kb-image-link-picker-search { flex-basis: 100%; }
   #kbImageLinkPickerDialog .kb-image-link-picker-filters select { flex: 1; }
+  #kbImageLinkPickerDialog .kb-picker-tag-select { flex: 1; min-width: 140px; width: auto; }
 }
 @media (max-width: 599px) {
   #kbImageLinkPickerDialog { border-radius: 0; height: 100dvh; max-height: 100dvh; width: 100vw; }

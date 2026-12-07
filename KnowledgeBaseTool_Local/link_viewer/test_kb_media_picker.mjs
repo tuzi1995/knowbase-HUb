@@ -5,23 +5,75 @@ import vm from 'node:vm';
 const source = readFileSync(new URL('./app_v8.js', import.meta.url), 'utf8');
 const picker = source.slice(source.indexOf('const kbImageLinkPickerState ='), source.indexOf('window.newProductReleaseContext ='));
 function setup() {
-  const nodes = new Map();
-  const element = () => ({ value: '', textContent: '', disabled: false, hidden: false, open: true,
-    classList: {toggle(){},remove(){}},setAttribute(){},focus(){},dispatchEvent(){},close(){this.open=false;} });
+  const nodes = new Map(), documentListeners = new Map();
+  let activeElement = null;
+  const element = () => {
+    const listeners = new Map(), classes = new Set();
+    const node = { value: '', textContent: '', disabled: false, hidden: false, open: true,
+      children: [], dataset: {}, attributes: {}, parentNode: null,
+      classList: {
+        add(...names){ names.forEach(name=>classes.add(name)); },
+        remove(...names){ names.forEach(name=>classes.delete(name)); },
+        toggle(name,force){
+          const enabled=force===undefined?!classes.has(name):Boolean(force);
+          if (enabled) classes.add(name); else classes.delete(name);
+          return enabled;
+        },
+        contains(name){ return classes.has(name); }
+      },
+      setAttribute(name,value){ node.attributes[name]=String(value); },
+      getAttribute(name){ return node.attributes[name]; },
+      removeAttribute(name){ delete node.attributes[name]; },
+      focus(){ activeElement=node; },
+      addEventListener(type,handler){
+        if (!listeners.has(type)) listeners.set(type,[]);
+        listeners.get(type).push(handler);
+      },
+      dispatchEvent(event){
+        if (!event.target) event.target=node;
+        event.currentTarget=node;
+        for (const handler of listeners.get(event.type)||[]) handler.call(node,event);
+        return !event.defaultPrevented;
+      },
+      click(){ node.dispatchEvent({type:'click',preventDefault(){this.defaultPrevented=true;},stopPropagation(){}}); },
+      querySelectorAll(selector){ return selector==='.kb-picker-tag-option'?[...node.children]:[]; },
+      replaceChildren(...children){
+        node.children=children;
+        children.forEach(child=>{ child.parentNode=node; });
+      },
+      append(...children){ node.replaceChildren(...node.children,...children); },
+      contains(target){
+        for (let current=target;current;current=current.parentNode) if (current===node) return true;
+        return false;
+      },
+      showModal(){ node.open=true; }, close(){ node.open=false; }
+    };
+    return node;
+  };
   const get = id => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); };
   const fields = {image_urls: element(), video_urls: element()};
   const calls = [], rendered = [], feedback = [];
+  const document = {getElementById:get, querySelectorAll:()=>[], createElement:element, createElementNS:element,
+    querySelector:s=>fields[s.includes('video_urls')?'video_urls':'image_urls'],
+    get activeElement(){ return activeElement; },
+    addEventListener(type,handler){
+      if (!documentListeners.has(type)) documentListeners.set(type,[]);
+      documentListeners.get(type).push(handler);
+    }};
   const context = vm.createContext({URL, URLSearchParams, Map, clearTimeout, setTimeout,
-    Event: class {}, document: {getElementById:get, querySelectorAll:()=>[],
-      querySelector:s=>fields[s.includes('video_urls')?'video_urls':'image_urls']},
+    Event: class {}, document,
     api:path=>new Promise((resolve,reject)=>calls.push({path,resolve,reject}))});
   vm.runInContext(picker, context);
   context.renderKBImageLinkPickerItems = items => rendered.push(items);
   context.renderKBImageLinkPickerFeedback = (...args) => feedback.push(args);
   get('kbImageLinkType').value='media'; get('kbImageLinkSort').value='desc';
+  get('kbImageLinkTagDropdown').hidden=true;
   const run = code => vm.runInContext(code, context);
   const respond = (index, data, total=60, page=1) => calls[index].resolve({success:true,data,total,page});
-  return {context,get,calls,rendered,feedback,fields,run,respond};
+  const dispatchDocument = (type,event) => {
+    for (const handler of documentListeners.get(type)||[]) handler(event);
+  };
+  return {context,get,calls,rendered,feedback,fields,run,respond,dispatchDocument,active:()=>activeElement};
 }
 
 test('rapid filter changes discard old responses and keep the combined query', async()=>{
@@ -38,6 +90,68 @@ test('rapid filter changes discard old responses and keep the combined query', a
   respond(0,[{url:'old.jpg'}],60,2); await first;
   assert.equal(rendered.length,1); assert.equal(rendered[0][0].url,'new.mp4');
   assert.equal(get('kbImageLinkPickerStatus').textContent,'筛选出 3 个素材 · 共 60 个');
+});
+
+test('tag popup searches locally and applies one selected tag to the next request', async()=>{
+  const {context,get,calls,respond,active}=setup();
+  vm.runInContext("kbImageLinkPickerState.tags=['产品对比图','部件-充电触片','部件-浮漂','开箱图-洗地机'];kbImageLinkPickerState.allTotal=60",context);
+  context.toggleKBImageLinkTagDropdown();
+  assert.equal(get('kbImageLinkTagDropdown').hidden,false);
+  assert.equal(get('kbImageLinkTagTrigger').attributes['aria-expanded'],'true');
+  assert.equal(active(),get('kbImageLinkTagSearch'));
+  get('kbImageLinkTagSearch').value='部件';
+  context.renderKBImageLinkTagOptions();
+  assert.deepEqual(get('kbImageLinkTagOptions').children.map(node=>node.textContent),['部件-充电触片','部件-浮漂']);
+  assert.equal(calls.length,0,'typing in tag search must not request materials');
+  get('kbImageLinkTagOptions').children[0].click();
+  assert.equal(get('kbImageLinkTag').value,'部件-充电触片');
+  assert.equal(get('kbImageLinkTagValue').textContent,'部件-充电触片');
+  assert.equal(get('kbImageLinkTagDropdown').hidden,true);
+  assert.equal(active(),get('kbImageLinkTagTrigger'));
+  const query=new URL(calls[0].path,'https://example.com').searchParams;
+  assert.equal(query.get('tags'),'部件-充电触片'); assert.equal(query.get('page'),'1');
+  respond(0,[],1); await new Promise(resolve=>setImmediate(resolve));
+});
+
+test('tag search shows an empty state and reset clears the selected tag',()=>{
+  const {context,get,calls}=setup();
+  vm.runInContext("kbImageLinkPickerState.tags=['部件-充电触片']",context);
+  context.setKBImageLinkTagDropdownOpen(true);
+  get('kbImageLinkTagSearch').value='不存在';
+  context.renderKBImageLinkTagOptions();
+  assert.equal(get('kbImageLinkTagOptions').children.length,0);
+  assert.equal(get('kbImageLinkTagEmpty').hidden,false);
+  get('kbImageLinkTag').value='部件-充电触片';
+  context.clearKBImageLinkPickerFilters();
+  assert.equal(get('kbImageLinkTag').value,'');
+  assert.equal(get('kbImageLinkTagValue').textContent,'全部标签');
+  assert.equal(get('kbImageLinkTagDropdown').hidden,true);
+  assert.equal(new URL(calls[0].path,'https://example.com').searchParams.has('tags'),false);
+});
+
+test('tag popup supports keyboard selection, Escape and outside pointer dismissal',async()=>{
+  const {context,get,calls,respond,active,dispatchDocument}=setup();
+  get('kbImageLinkPickerDialog').open=false;
+  context.openKBImageLinkPicker();
+  respond(0,[],60);
+  calls[1].resolve(['部件-充电触片','部件-浮漂']);
+  await new Promise(resolve=>setImmediate(resolve));
+  let prevented=0;
+  context.handleKBImageLinkTagTriggerKeydown({key:'ArrowDown',preventDefault(){prevented++;}});
+  assert.equal(prevented,1); assert.equal(active(),get('kbImageLinkTagSearch'));
+  get('kbImageLinkTagSearch').value='充电';
+  context.renderKBImageLinkTagOptions();
+  context.handleKBImageLinkTagSearchKeydown({key:'Enter',preventDefault(){prevented++;}});
+  assert.equal(get('kbImageLinkTag').value,'部件-充电触片'); assert.equal(calls.length,3);
+  context.setKBImageLinkTagDropdownOpen(true);
+  let stopped=0;
+  context.handleKBImageLinkTagSearchKeydown({key:'Escape',preventDefault(){prevented++;},stopPropagation(){stopped++;}});
+  assert.equal(get('kbImageLinkTagDropdown').hidden,true); assert.equal(stopped,1);
+  assert.equal(active(),get('kbImageLinkTagTrigger'));
+  context.setKBImageLinkTagDropdownOpen(true);
+  dispatchDocument('pointerdown',{target:get('kbImageLinkSearch')});
+  assert.equal(get('kbImageLinkTagDropdown').hidden,true);
+  assert.equal(calls.length,3,'opening and dismissing the popup must not request materials');
 });
 
 test('cross-page choices deduplicate; reset clears selections and keeps filters', async()=>{

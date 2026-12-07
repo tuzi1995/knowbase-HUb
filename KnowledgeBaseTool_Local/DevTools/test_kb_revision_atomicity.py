@@ -172,3 +172,77 @@ def test_complete_revision_repairs_missing_delete_log_before_physical_delete(rev
     delete_logs = [row for row in client.tables['knowledge_base_modifications']
                    if row.get('kb_id') == 'KB-001' and row.get('change_type') == 'delete']
     assert len(delete_logs) == 1
+
+
+def test_editing_deleting_item_changes_status_and_completion_keeps_it(revision_client):
+    client, http = revision_client
+    client.tables['knowledge_base_v1'][0]['review_status'] = 'deleting'
+    client.tables['knowledge_base_modifications'] = [{
+        'id': 1, 'kb_id': 'KB-001', 'question_wiki_id': 'KB-001',
+        'change_type': 'delete', 'record_scope': 'formal',
+    }]
+
+    response = http.post('/api/kb/update', json={
+        'question_wiki_id': 'KB-001',
+        'answer': '删除前最后修改后的答案',
+    })
+
+    assert response.status_code == 200, response.get_json()
+    row = next(item for item in client.tables['knowledge_base_v1'] if item['question_wiki_id'] == 'KB-001')
+    assert (row['review_status'], row['answer']) == ('modifying', '删除前最后修改后的答案')
+    logs = [item for item in client.tables['knowledge_base_modifications'] if item['kb_id'] == 'KB-001']
+    assert [item['change_type'] for item in logs] == ['delete', 'edit']
+
+    completed = http.post('/api/kb/complete_revision')
+
+    assert completed.status_code == 200, completed.get_json()
+    assert completed.get_json()['deleted_count'] == 0
+    row = next(item for item in client.tables['knowledge_base_v1'] if item['question_wiki_id'] == 'KB-001')
+    assert (row['review_status'], row['answer']) == ('unadjusted', '删除前最后修改后的答案')
+
+
+def test_batch_editing_deleting_item_changes_status_and_completion_keeps_it(revision_client):
+    client, http = revision_client
+    client.tables['knowledge_base_v1'][0]['review_status'] = 'deleting'
+    client.tables['knowledge_base_modifications'] = [{
+        'id': 1, 'kb_id': 'KB-001', 'question_wiki_id': 'KB-001',
+        'change_type': 'delete', 'record_scope': 'formal',
+    }]
+
+    response = http.post('/api/kb/batch-update', json={
+        'ids': ['KB-001'],
+        'operations': [{'field': 'question_type', 'value': '售后'}],
+    })
+
+    assert response.status_code == 200, response.get_json()
+    row = next(item for item in client.tables['knowledge_base_v1'] if item['question_wiki_id'] == 'KB-001')
+    assert (row['review_status'], row['question_type']) == ('modifying', '售后')
+    logs = [item for item in client.tables['knowledge_base_modifications'] if item['kb_id'] == 'KB-001']
+    assert [item['change_type'] for item in logs] == ['delete', 'edit']
+
+    completed = http.post('/api/kb/complete_revision')
+
+    assert completed.status_code == 200, completed.get_json()
+    assert completed.get_json()['deleted_count'] == 0
+    row = next(item for item in client.tables['knowledge_base_v1'] if item['question_wiki_id'] == 'KB-001')
+    assert (row['review_status'], row['question_type']) == ('unadjusted', '售后')
+
+
+def test_noop_edit_does_not_cancel_pending_deletion(revision_client):
+    client, http = revision_client
+    client.tables['knowledge_base_v1'][0]['review_status'] = 'deleting'
+    client.tables['knowledge_base_modifications'] = [{
+        'id': 1, 'kb_id': 'KB-001', 'question_wiki_id': 'KB-001',
+        'change_type': 'delete', 'record_scope': 'formal',
+    }]
+
+    response = http.post('/api/kb/update', json={
+        'question_wiki_id': 'KB-001',
+        'answer': '请按说明书清洁。',
+    })
+
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()['no_change'] is True
+    row = next(item for item in client.tables['knowledge_base_v1'] if item['question_wiki_id'] == 'KB-001')
+    assert row['review_status'] == 'deleting'
+    assert len(client.tables['knowledge_base_modifications']) == 1

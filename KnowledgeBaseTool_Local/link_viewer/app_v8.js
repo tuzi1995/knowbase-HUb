@@ -151,8 +151,14 @@ function openKBImageLinkPicker(mediaType = 'image') {
     kbImageLinkPickerState.allTotal = null;
     kbImageLinkPickerState.total = 0;
     if (!kbImageLinkPickerState.closeBound) {
-        dialog.addEventListener('cancel', event => { event.preventDefault(); closeKBImageLinkPicker(); });
+        dialog.addEventListener('cancel', event => {
+            event.preventDefault();
+            const dropdown = document.getElementById('kbImageLinkTagDropdown');
+            if (dropdown && !dropdown.hidden) closeKBImageLinkTagDropdown(true);
+            else closeKBImageLinkPicker();
+        });
         dialog.addEventListener('close', () => {
+            closeKBImageLinkTagDropdown();
             clearTimeout(kbImageLinkPickerState.timer);
             ++kbImageLinkPickerState.requestId;
             ++kbImageLinkPickerState.session;
@@ -162,12 +168,26 @@ function openKBImageLinkPicker(mediaType = 'image') {
             kbImageLinkPickerState.returnFocus?.focus();
         });
         dialog.addEventListener('keydown', event => {
+            const dropdown = document.getElementById('kbImageLinkTagDropdown');
+            if (event.key === 'Escape' && dropdown && !dropdown.hidden) {
+                event.preventDefault();
+                event.stopPropagation();
+                closeKBImageLinkTagDropdown(true);
+                return;
+            }
             if (event.key !== 'Tab') return;
-            const focusable = [...dialog.querySelectorAll('button:not(:disabled), input, select, [tabindex="0"]')]
+            const focusable = [...dialog.querySelectorAll('button:not(:disabled), input:not([type="hidden"]), select, [tabindex="0"]')]
                 .filter(node => !node.hidden && node.getClientRects().length);
             const first = focusable[0], last = focusable[focusable.length - 1];
             if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
             else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+        });
+        document.addEventListener('pointerdown', event => {
+            const dropdown = document.getElementById('kbImageLinkTagDropdown');
+            const tagSelect = document.getElementById('kbImageLinkTagSelect');
+            if (dialog.open && dropdown && !dropdown.hidden && tagSelect && !tagSelect.contains(event.target)) {
+                closeKBImageLinkTagDropdown();
+            }
         });
         kbImageLinkPickerState.closeBound = true;
     }
@@ -176,8 +196,9 @@ function openKBImageLinkPicker(mediaType = 'image') {
     document.getElementById('kbImageLinkType').value = kbImageLinkPickerState.mediaType;
     document.getElementById('kbImageLinkSort').value = 'desc';
     kbImageLinkPickerState.tags = [];
-    renderKBImageLinkTagOptions();
     document.getElementById('kbImageLinkTag').value = '';
+    closeKBImageLinkTagDropdown();
+    renderKBImageLinkTagOptions();
     kbImageLinkPickerState.page = 1;
     updateKBImageLinkPickerSelection();
     dialog.showModal();
@@ -190,12 +211,13 @@ function openKBImageLinkPicker(mediaType = 'image') {
         renderKBImageLinkTagOptions();
     }).catch(() => {
         if (session === kbImageLinkPickerState.session) {
-            document.getElementById('kbImageLinkTag').title = '标签暂时无法加载，可关闭后重试';
+            document.getElementById('kbImageLinkTagTrigger').title = '标签暂时无法加载，可关闭后重试';
         }
     });
 }
 
 function closeKBImageLinkPicker() {
+    closeKBImageLinkTagDropdown();
     clearTimeout(kbImageLinkPickerState.timer);
     ++kbImageLinkPickerState.requestId;
     const dialog = document.getElementById('kbImageLinkPickerDialog');
@@ -209,14 +231,135 @@ function setKBImageLinkPickerStatus(message) {
     if (status) status.textContent = message || '';
 }
 
+function setKBImageLinkTagDropdownOpen(open, focusSearch = true) {
+    const dropdown = document.getElementById('kbImageLinkTagDropdown');
+    const trigger = document.getElementById('kbImageLinkTagTrigger');
+    if (!dropdown || !trigger) return;
+    dropdown.hidden = !open;
+    trigger.setAttribute('aria-expanded', String(Boolean(open)));
+    if (!open) return;
+    const search = document.getElementById('kbImageLinkTagSearch');
+    if (search) search.value = '';
+    renderKBImageLinkTagOptions();
+    if (focusSearch) search?.focus();
+}
+
+function toggleKBImageLinkTagDropdown() {
+    const dropdown = document.getElementById('kbImageLinkTagDropdown');
+    if (dropdown) setKBImageLinkTagDropdownOpen(dropdown.hidden);
+}
+
+function closeKBImageLinkTagDropdown(restoreFocus = false) {
+    setKBImageLinkTagDropdownOpen(false);
+    if (restoreFocus) document.getElementById('kbImageLinkTagTrigger')?.focus();
+}
+
+function selectKBImageLinkTag(tag) {
+    document.getElementById('kbImageLinkTag').value = tag || '';
+    closeKBImageLinkTagDropdown(true);
+    renderKBImageLinkTagOptions();
+    loadKBImageLinkPickerPage(1);
+}
+
+function getKBImageLinkTagOptionButtons() {
+    return [...(document.getElementById('kbImageLinkTagOptions')?.querySelectorAll('.kb-picker-tag-option') || [])];
+}
+
 function renderKBImageLinkTagOptions() {
-    const select = document.getElementById('kbImageLinkTag');
-    if (!select) return;
-    const selected = select.value;
-    select.replaceChildren(new Option('全部标签', ''));
-    kbImageLinkPickerState.tags.forEach(tag => select.add(new Option(tag, tag)));
-    if (kbImageLinkPickerState.tags.includes(selected)) select.value = selected;
-    select.removeAttribute('title');
+    const input = document.getElementById('kbImageLinkTag');
+    const options = document.getElementById('kbImageLinkTagOptions');
+    if (!input || !options) return;
+    const selected = input.value;
+    const valueLabel = document.getElementById('kbImageLinkTagValue');
+    const trigger = document.getElementById('kbImageLinkTagTrigger');
+    if (valueLabel) valueLabel.textContent = selected || '全部标签';
+    if (trigger) trigger.title = selected || '全部标签';
+    const search = document.getElementById('kbImageLinkTagSearch');
+    const query = search?.value.trim().toLocaleLowerCase() || '';
+    const entries = [{ value: '', label: '全部标签' }]
+        .concat(kbImageLinkPickerState.tags.map(tag => ({ value: tag, label: tag })))
+        .filter(entry => !query || entry.label.toLocaleLowerCase().includes(query));
+    const buttons = entries.map((entry, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.id = `kbImageLinkTagOption-${index}`;
+        button.className = 'kb-picker-tag-option';
+        button.dataset.value = entry.value;
+        button.setAttribute('role', 'option');
+        button.setAttribute('aria-selected', String(entry.value === selected));
+        button.classList.toggle('is-selected', entry.value === selected);
+        button.textContent = entry.label;
+        button.tabIndex = -1;
+        button.addEventListener('click', () => selectKBImageLinkTag(entry.value));
+        button.addEventListener('keydown', handleKBImageLinkTagOptionKeydown);
+        return button;
+    });
+    const active = buttons.find(button => button.dataset.value === selected) || buttons[0];
+    if (active) {
+        active.classList.add('is-active');
+        active.tabIndex = 0;
+        search?.setAttribute('aria-activedescendant', active.id);
+    } else {
+        search?.removeAttribute('aria-activedescendant');
+    }
+    options.replaceChildren(...buttons);
+    const empty = document.getElementById('kbImageLinkTagEmpty');
+    if (empty) empty.hidden = buttons.length > 0;
+}
+
+function handleKBImageLinkTagTriggerKeydown(event) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        setKBImageLinkTagDropdownOpen(true);
+    } else if (event.key === 'Escape') {
+        closeKBImageLinkTagDropdown(true);
+    }
+}
+
+function handleKBImageLinkTagSearchKeydown(event) {
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeKBImageLinkTagDropdown(true);
+        return;
+    }
+    const buttons = getKBImageLinkTagOptionButtons();
+    const active = buttons.find(button => button.classList.contains('is-active')) || buttons[0];
+    if (event.key === 'ArrowDown' && active) {
+        event.preventDefault();
+        active.focus();
+    } else if (event.key === 'Enter' && active) {
+        event.preventDefault();
+        active.click();
+    }
+}
+
+function handleKBImageLinkTagOptionKeydown(event) {
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeKBImageLinkTagDropdown(true);
+        return;
+    }
+    const buttons = getKBImageLinkTagOptionButtons();
+    const current = buttons.indexOf(event.currentTarget);
+    let next = current;
+    if (event.key === 'ArrowDown') next = Math.min(buttons.length - 1, current + 1);
+    else if (event.key === 'ArrowUp') next = current - 1;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = buttons.length - 1;
+    else return;
+    event.preventDefault();
+    if (next < 0) {
+        document.getElementById('kbImageLinkTagSearch')?.focus();
+        return;
+    }
+    buttons.forEach(button => {
+        const isActive = button === buttons[next];
+        button.classList.toggle('is-active', isActive);
+        button.tabIndex = isActive ? 0 : -1;
+    });
+    buttons[next]?.focus();
 }
 
 function scheduleKBImageLinkSearch() {
@@ -239,6 +382,8 @@ function clearKBImageLinkPickerFilters() {
     document.getElementById('kbImageLinkSearchClear').hidden = true;
     document.getElementById('kbImageLinkType').value = kbImageLinkPickerState.mediaType;
     document.getElementById('kbImageLinkTag').value = '';
+    closeKBImageLinkTagDropdown();
+    renderKBImageLinkTagOptions();
     loadKBImageLinkPickerPage(1);
 }
 
@@ -1390,6 +1535,20 @@ let kbTagsLoadPromise = null;
 let kbMappingTagsConfig = null;
 let kbMappingCategoryOrder = [];
 
+const KB_ANSWER_TYPE_OPTIONS = ['文本', '图片', '视频', '链接', '混合'];
+const kbSearchMultiSelectState = {
+    productNameSearch: {
+        options: [], selected: new Set(), matchMode: 'any', open: false, query: '', queryActive: false,
+        input: null, panel: null, toggle: null,
+    },
+    answerTypeSearch: {
+        options: [...KB_ANSWER_TYPE_OPTIONS], selected: new Set(), open: false, query: '', queryActive: false,
+        input: null, panel: null, toggle: null,
+    },
+};
+let kbSearchMultiSelectGlobalBound = false;
+let kbTableLoadRequestId = 0;
+
 function orderedMappingCategories(mappings, order = []) {
     const keys = Object.keys(mappings || {});
     const saved = Array.isArray(order) ? order : [];
@@ -1797,10 +1956,11 @@ async function openKbEditEmbedRequest() {
 }
 
 function clearKBActionFilters() {
-    ['idSearch', 'productNameSearch', 'questionSearch', 'similarQuestionSearch', 'answerSearch', 'urlSearch'].forEach(id => {
+    ['idSearch', 'productNameSearch', 'questionSearch', 'similarQuestionSearch', 'answerSearch', 'answerTypeSearch', 'urlSearch'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.value = '';
     });
+    clearKBSearchMultiSelects();
     const draftFilter = document.getElementById('kbDraftStatusFilter');
     if (draftFilter) draftFilter.value = '';
     document.querySelectorAll('#reviewStatusChips .tag-chip').forEach(chip => {
@@ -13631,6 +13791,7 @@ function parseSmartListValue(value, options = {}) {
 }
 
 async function loadKBTable(page = 1) {
+    const requestId = ++kbTableLoadRequestId;
     try {
         await refreshKBMappingTagsConfig();
     } catch (error) {
@@ -13638,6 +13799,7 @@ async function loadKBTable(page = 1) {
         clearKBCache();
         console.error('Failed to load mapping tags:', error);
     }
+    if (requestId !== kbTableLoadRequestId) return;
     const tableInputs = document.querySelectorAll('input[name="kbTable"]');
     let table = 'knowledge_base_v1';
     tableInputs.forEach(input => { if (input.checked) table = input.value; });
@@ -13647,6 +13809,9 @@ async function loadKBTable(page = 1) {
     const question = document.getElementById('questionSearch').value.trim();
     const similarQuestion = document.getElementById('similarQuestionSearch') ? document.getElementById('similarQuestionSearch').value.trim() : '';
     const answer = document.getElementById('answerSearch').value.trim();
+    const answerType = document.getElementById('answerTypeSearch') ? document.getElementById('answerTypeSearch').value.trim() : '';
+    const selectedProductValues = getKBSearchSelectedValues('productNameSearch');
+    const selectedAnswerTypeValues = getKBSearchSelectedValues('answerTypeSearch');
     const url = document.getElementById('urlSearch') ? document.getElementById('urlSearch').value.trim() : '';
     const localDraftFilter = document.getElementById('kbDraftStatusFilter') ? document.getElementById('kbDraftStatusFilter').value : '';
     const selectedTagNames = Array.from(kbSelectedTags).map(t => String(t ?? '').trim()).filter(Boolean);
@@ -13672,10 +13837,15 @@ async function loadKBTable(page = 1) {
         params.append('ids', Array.from(selectedKBRows).join(','));
     } else {
         params.append('id', id);
-        params.append('product', product);
+        if (selectedProductValues.length) {
+            params.append('product_values', JSON.stringify(selectedProductValues));
+            params.append('product_match_mode', kbSearchMultiSelectState.productNameSearch.matchMode || 'any');
+        } else params.append('product', product);
         params.append('question', question);
         params.append('similar_question', similarQuestion);
         params.append('answer', answer);
+        if (selectedAnswerTypeValues.length) params.append('answer_type_values', JSON.stringify(selectedAnswerTypeValues));
+        else params.append('answer_type', answerType);
         params.append('url', url);
     }
 
@@ -13702,6 +13872,8 @@ async function loadKBTable(page = 1) {
     // 尝试从缓存获取数据
     const cacheKey = getCacheKey(page, params);
     const cachedData = getFromCache(cacheKey);
+
+    if (requestId !== kbTableLoadRequestId) return;
 
     if (cachedData) {
         console.log(`✓ 使用缓存数据（第 ${page} 页）`);
@@ -13741,6 +13913,7 @@ async function loadKBTable(page = 1) {
 
     try {
         const res = await api(`/kb/data?${params.toString()}`);
+        if (requestId !== kbTableLoadRequestId) return;
 
         if (res.error) {
              tbody.innerHTML = `<tr><td colspan="100" class="error-message">加载失败: ${res.error}</td></tr>`;
@@ -16648,6 +16821,284 @@ function searchKBDebounced() {
     debouncedLoadKBTable(1);
 }
 
+// 知识库搜索框：输入用于模糊筛选，勾选一个或多个选项后按选项精确筛选。
+// 选项面板挂到 body，避免被知识库卡片的 overflow:hidden 裁剪。
+function getKBSearchSelectedValues(inputId) {
+    const state = kbSearchMultiSelectState[inputId];
+    return state ? Array.from(state.selected).map(value => String(value || '').trim()).filter(Boolean) : [];
+}
+
+function setKBSearchMultiSelectOptions(inputId, options) {
+    const state = kbSearchMultiSelectState[inputId];
+    if (!state) return;
+    const values = Array.isArray(options) ? options : [];
+    state.options = [...new Set(values.map(value => String(value || '').trim()).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
+    if (state.open) renderKBSearchMultiSelect(inputId);
+    syncKBSearchMultiSelect(inputId);
+}
+
+function syncKBSearchMultiSelect(inputId) {
+    const state = kbSearchMultiSelectState[inputId];
+    if (!state || !state.input) return;
+    const selected = getKBSearchSelectedValues(inputId);
+    if (state.toggle) {
+        const count = state.toggle.querySelector('[data-kb-ms-count]');
+        if (count) {
+            count.textContent = selected.length ? String(selected.length) : '';
+            count.hidden = !selected.length;
+        }
+        state.toggle.title = selected.length ? `已选：${selected.join('、')}` : '打开选项';
+        state.toggle.setAttribute('aria-label', selected.length ? `已选 ${selected.length} 项，打开选项` : '打开选项');
+    }
+    const selectedDisplay = selected.length ? selected.join('、') : '';
+    if (!state.queryActive && state.input.value !== selectedDisplay) {
+        state.input.value = selectedDisplay;
+    }
+    if (state.panel) {
+        const summary = state.panel.querySelector('[data-kb-ms-summary]');
+        if (summary) summary.textContent = selected.length ? `已选 ${selected.length} 项` : '可单选或多选';
+        const hint = state.panel.querySelector('[data-kb-ms-hint]');
+        if (hint) {
+            hint.textContent = selected.length
+                ? '当前按勾选项筛选；清空勾选后可按输入内容搜索'
+                : '未勾选时，按输入内容进行模糊搜索';
+        }
+        const clear = state.panel.querySelector('[data-kb-ms-clear]');
+        if (clear) clear.disabled = !selected.length;
+    }
+}
+
+function renderKBSearchMultiSelect(inputId) {
+    const state = kbSearchMultiSelectState[inputId];
+    if (!state || !state.panel || !state.input) return;
+    const panel = state.panel;
+    panel.innerHTML = '';
+
+    const header = document.createElement('div');
+    header.className = 'kb-search-multiselect-header';
+    const summary = document.createElement('span');
+    summary.dataset.kbMsSummary = 'true';
+    summary.className = 'kb-search-multiselect-summary';
+    header.appendChild(summary);
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.dataset.kbMsClear = 'true';
+    clear.className = 'kb-search-multiselect-clear';
+    clear.textContent = '清空勾选';
+    clear.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        state.selected.clear();
+        syncKBSearchMultiSelect(inputId);
+        searchKB();
+        state.input.focus();
+    });
+    header.appendChild(clear);
+    panel.appendChild(header);
+
+    const optionsContainer = document.createElement('div');
+    optionsContainer.className = 'kb-search-multiselect-options';
+    const query = String(state.queryActive ? state.query : state.input.value || '').trim().toLocaleLowerCase();
+    const matching = state.options.filter(value => !query || value.toLocaleLowerCase().includes(query));
+    if (!matching.length) {
+        const empty = document.createElement('div');
+        empty.className = 'kb-search-multiselect-empty';
+        empty.textContent = state.options.length ? '没有匹配选项，可直接输入搜索' : '暂无可选项，可直接输入搜索';
+        optionsContainer.appendChild(empty);
+    } else {
+        matching.forEach(value => {
+            const label = document.createElement('label');
+            label.className = 'kb-search-multiselect-option';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.value = value;
+            checkbox.checked = state.selected.has(value);
+            checkbox.addEventListener('change', () => {
+                if (checkbox.checked) state.selected.add(value);
+                else state.selected.delete(value);
+                state.query = '';
+                state.queryActive = false;
+                syncKBSearchMultiSelect(inputId);
+                renderKBSearchMultiSelect(inputId);
+                searchKB();
+            });
+            const text = document.createElement('span');
+            text.textContent = value;
+            label.appendChild(checkbox);
+            label.appendChild(text);
+            optionsContainer.appendChild(label);
+        });
+    }
+    panel.appendChild(optionsContainer);
+
+    const hint = document.createElement('div');
+    hint.dataset.kbMsHint = 'true';
+    hint.className = 'kb-search-multiselect-hint';
+    panel.appendChild(hint);
+    syncKBSearchMultiSelect(inputId);
+}
+
+function positionKBSearchMultiSelect(inputId) {
+    const state = kbSearchMultiSelectState[inputId];
+    if (!state || !state.open || !state.input || !state.panel) return;
+    const rect = state.input.getBoundingClientRect();
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1024;
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 768;
+    const width = Math.min(Math.max(rect.width, 240), Math.max(160, viewportWidth - 16));
+    const left = Math.max(8, Math.min(rect.left, viewportWidth - width - 8));
+    const panel = state.panel;
+    panel.style.width = `${width}px`;
+    panel.style.left = `${left}px`;
+    panel.style.right = 'auto';
+    panel.style.bottom = 'auto';
+    panel.style.top = `${rect.bottom + 6}px`;
+    const belowSpace = viewportHeight - rect.bottom - 14;
+    if (belowSpace < 220 && rect.top > 260) {
+        panel.style.top = 'auto';
+        panel.style.bottom = `${viewportHeight - rect.top + 6}px`;
+        panel.style.maxHeight = `${Math.min(300, Math.max(140, rect.top - 14))}px`;
+    } else {
+        panel.style.maxHeight = `${Math.min(300, Math.max(140, belowSpace))}px`;
+    }
+}
+
+function closeKBSearchMultiSelect(inputId) {
+    const state = kbSearchMultiSelectState[inputId];
+    if (!state) return;
+    state.open = false;
+    if (state.panel) state.panel.hidden = true;
+    if (state.input) state.input.setAttribute('aria-expanded', 'false');
+}
+
+function closeAllKBSearchMultiSelects(exceptId = '') {
+    Object.keys(kbSearchMultiSelectState).forEach(inputId => {
+        if (inputId !== exceptId) closeKBSearchMultiSelect(inputId);
+    });
+}
+
+function openKBSearchMultiSelect(inputId) {
+    const state = kbSearchMultiSelectState[inputId];
+    if (!state || !state.input || !state.panel) return;
+    closeAllKBSearchMultiSelects(inputId);
+    state.open = true;
+    state.panel.hidden = false;
+    state.input.setAttribute('aria-expanded', 'true');
+    renderKBSearchMultiSelect(inputId);
+    positionKBSearchMultiSelect(inputId);
+}
+
+function clearKBSearchMultiSelects() {
+    Object.keys(kbSearchMultiSelectState).forEach(inputId => {
+        const state = kbSearchMultiSelectState[inputId];
+        state.selected.clear();
+        closeKBSearchMultiSelect(inputId);
+        syncKBSearchMultiSelect(inputId);
+    });
+}
+
+function initKBSearchMultiSelects() {
+    Object.entries(kbSearchMultiSelectState).forEach(([inputId, state]) => {
+        const input = document.getElementById(inputId);
+        if (!input || state.input) return;
+        const parent = input.parentNode;
+        if (!parent) return;
+        const wrapper = document.createElement('div');
+        wrapper.className = 'kb-search-multiselect';
+        wrapper.dataset.kbMultiselect = inputId;
+        parent.insertBefore(wrapper, input);
+        wrapper.appendChild(input);
+        input.classList.add('kb-search-multiselect-input');
+        input.setAttribute('autocomplete', 'off');
+        input.setAttribute('aria-haspopup', 'dialog');
+        input.setAttribute('aria-expanded', 'false');
+        input.setAttribute('aria-controls', `${inputId}Options`);
+
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'kb-search-multiselect-toggle';
+        toggle.innerHTML = '<span data-kb-ms-count class="kb-search-multiselect-count" hidden></span><span aria-hidden="true">▾</span>';
+        wrapper.appendChild(toggle);
+
+        const panel = document.createElement('div');
+        panel.id = `${inputId}Options`;
+        panel.className = 'kb-search-multiselect-panel';
+        panel.hidden = true;
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-label', inputId === 'productNameSearch' ? '产品名称选项' : '答案类型选项');
+        document.body.appendChild(panel);
+        state.input = input;
+        state.panel = panel;
+        state.toggle = toggle;
+
+        input.addEventListener('focus', () => {
+            state.query = '';
+            state.queryActive = true;
+            input.value = '';
+            openKBSearchMultiSelect(inputId);
+        });
+        input.addEventListener('click', () => openKBSearchMultiSelect(inputId));
+        input.addEventListener('input', () => {
+            state.query = input.value;
+            state.queryActive = true;
+            if (state.open) renderKBSearchMultiSelect(inputId);
+            else openKBSearchMultiSelect(inputId);
+            searchKBDebounced();
+        });
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                closeKBSearchMultiSelect(inputId);
+                state.queryActive = false;
+                state.query = '';
+                syncKBSearchMultiSelect(inputId);
+                searchKB();
+            } else if (event.key === 'Escape') {
+                event.preventDefault();
+                closeKBSearchMultiSelect(inputId);
+            } else if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                openKBSearchMultiSelect(inputId);
+            }
+        });
+        toggle.addEventListener('click', event => {
+            event.preventDefault();
+            if (state.open) closeKBSearchMultiSelect(inputId);
+            else {
+                openKBSearchMultiSelect(inputId);
+                input.focus();
+            }
+        });
+        syncKBSearchMultiSelect(inputId);
+    });
+
+    const productMatchMode = document.getElementById('productMatchMode');
+    if (productMatchMode && !productMatchMode.dataset.kbBound) {
+        productMatchMode.dataset.kbBound = 'true';
+        productMatchMode.value = kbSearchMultiSelectState.productNameSearch.matchMode || 'any';
+        productMatchMode.addEventListener('change', () => {
+            kbSearchMultiSelectState.productNameSearch.matchMode = productMatchMode.value === 'all' ? 'all' : 'any';
+            clearKBCache();
+            searchKB();
+        });
+    }
+
+    if (!kbSearchMultiSelectGlobalBound) {
+        document.addEventListener('click', event => {
+            const target = event.target;
+            if (target && target.closest && target.closest('.kb-search-multiselect, .kb-search-multiselect-panel')) return;
+            closeAllKBSearchMultiSelects();
+        });
+        window.addEventListener('resize', () => {
+            Object.keys(kbSearchMultiSelectState).forEach(positionKBSearchMultiSelect);
+        });
+        window.addEventListener('scroll', () => {
+            Object.keys(kbSearchMultiSelectState).forEach(positionKBSearchMultiSelect);
+        }, true);
+        kbSearchMultiSelectGlobalBound = true;
+    }
+}
+
 function __kbEditGetLocalDraftStatusForItem(item) {
     try {
         const id = String(item?.question_wiki_id || item?.id || '').trim();
@@ -16681,6 +17132,15 @@ async function loadKBProductCategoryChips() {
         if (res && typeof res === 'object' && res.data) catalog = res.data;
         if (!catalog || typeof catalog !== 'object' || Array.isArray(catalog)) catalog = {};
         const categories = Object.keys(catalog).map(x => String(x || '').trim()).filter(Boolean).sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
+        const productNames = [];
+        Object.values(catalog).forEach(models => {
+            if (!Array.isArray(models)) return;
+            models.forEach(model => {
+                const name = String(model || '').trim();
+                if (name) productNames.push(name);
+            });
+        });
+        setKBSearchMultiSelectOptions('productNameSearch', productNames);
         renderKBProductCategoryChips(categories);
     } catch (e) {
         renderKBProductCategoryChips([]);
@@ -16736,7 +17196,9 @@ function resetKBSearch() {
     document.getElementById('questionSearch').value = '';
     if (document.getElementById('similarQuestionSearch')) document.getElementById('similarQuestionSearch').value = '';
     document.getElementById('answerSearch').value = '';
+    if (document.getElementById('answerTypeSearch')) document.getElementById('answerTypeSearch').value = '';
     if(document.getElementById('urlSearch')) document.getElementById('urlSearch').value = '';
+    clearKBSearchMultiSelects();
     if (document.getElementById('kbDraftStatusFilter')) document.getElementById('kbDraftStatusFilter').value = '';
     syncKBDraftStatusChips();
     kbSelectedTags.clear();
@@ -22086,15 +22548,23 @@ function confirmExport() {
         const question = document.getElementById('questionSearch').value.trim();
         const similarQuestion = document.getElementById('similarQuestionSearch') ? document.getElementById('similarQuestionSearch').value.trim() : '';
         const answer = document.getElementById('answerSearch').value.trim();
+        const answerType = document.getElementById('answerTypeSearch') ? document.getElementById('answerTypeSearch').value.trim() : '';
+        const selectedProductValues = getKBSearchSelectedValues('productNameSearch');
+        const selectedAnswerTypeValues = getKBSearchSelectedValues('answerTypeSearch');
 
         const statusChips = document.querySelectorAll('#reviewStatusChips .tag-chip.active');
         const statuses = Array.from(statusChips).map(chip => chip.dataset.value);
 
         if (id) params.append('id', id);
-        if (product) params.append('product', product);
+        if (selectedProductValues.length) {
+            params.append('product_values', JSON.stringify(selectedProductValues));
+            params.append('product_match_mode', kbSearchMultiSelectState.productNameSearch.matchMode || 'any');
+        } else if (product) params.append('product', product);
         if (question) params.append('question', question);
         if (similarQuestion) params.append('similar_question', similarQuestion);
         if (answer) params.append('answer', answer);
+        if (selectedAnswerTypeValues.length) params.append('answer_type_values', JSON.stringify(selectedAnswerTypeValues));
+        else if (answerType) params.append('answer_type', answerType);
         if (statuses.length > 0) params.append('review_status', statuses.join(','));
     }
 
@@ -29703,6 +30173,7 @@ function enableAllTableColumnResize() {
 window.addEventListener('DOMContentLoaded', async () => {
   kbEditEmbedRequest = getKbEditEmbedRequest();
   kbActionEmbedRequest = getKbActionEmbedRequest();
+  initKBSearchMultiSelects();
   if (kbEditEmbedRequest || kbActionEmbedRequest) {
     try {
       await validateKbEmbedHostOrigin(kbEditEmbedRequest || kbActionEmbedRequest);
@@ -29790,7 +30261,6 @@ window.addEventListener('DOMContentLoaded', async () => {
   // ==========================================
   const searchInputIds = [
     'idSearch',
-    'productNameSearch',
     'questionSearch',
     'similarQuestionSearch',
     'answerSearch',
@@ -30046,7 +30516,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   updateKBPreviewSelectedButton();
 
   // KB filters support Enter to search.
-  ['idSearch', 'productNameSearch', 'questionSearch', 'similarQuestionSearch', 'answerSearch', 'urlSearch'].forEach((inputId) => {
+  ['idSearch', 'questionSearch', 'similarQuestionSearch', 'answerSearch', 'urlSearch'].forEach((inputId) => {
     const el = document.getElementById(inputId);
     if (!el) return;
     el.addEventListener('keydown', (e) => {
@@ -30151,6 +30621,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 // Markdown Editor (Answer) - ToastUI Editor + textarea compatibility
 let __kbAnswerTui = null;
 let __kbAnswerTuiSyncTimer = null;
+let __kbAnswerNormalizing = false;
 
 function __kbAnswerGetTextarea() {
     return document.getElementById('answerEditor');
@@ -30214,10 +30685,24 @@ function __kbAnswerEnsureTui() {
     return __kbAnswerTui;
 }
 
+function __kbAnswerNormalizeDuplicateListPrefixes(md) {
+    return String(md ?? '').replace(/^(\s*)(\d+)\.\s+(\d+)\.\s+/gm, '$1$3. ');
+}
+
 function __kbAnswerSyncToTextarea(opts = {}) {
     const ta = __kbAnswerGetTextarea();
     if (!ta || !__kbAnswerTui) return;
-    const md = __kbAnswerTui.getMarkdown();
+    let md = __kbAnswerTui.getMarkdown();
+    const normalized = __kbAnswerNormalizeDuplicateListPrefixes(md);
+    if (normalized !== md && !__kbAnswerNormalizing) {
+        __kbAnswerNormalizing = true;
+        try {
+            __kbAnswerTui.setMarkdown(normalized);
+            md = normalized;
+        } finally {
+            __kbAnswerNormalizing = false;
+        }
+    }
     if (ta.value !== md) ta.value = md;
     if (opts.emit) {
         try { ta.dispatchEvent(new Event('input', { bubbles: true })); } catch {}
@@ -30810,7 +31295,9 @@ function searchKBById(id) {
     if (document.getElementById('questionSearch')) document.getElementById('questionSearch').value = '';
     if (document.getElementById('similarQuestionSearch')) document.getElementById('similarQuestionSearch').value = '';
     if (document.getElementById('answerSearch')) document.getElementById('answerSearch').value = '';
+    if (document.getElementById('answerTypeSearch')) document.getElementById('answerTypeSearch').value = '';
     if (document.getElementById('urlSearch')) document.getElementById('urlSearch').value = '';
+    clearKBSearchMultiSelects();
 
     // Trigger search
     // Adding a small delay to ensure UI updates and tab switch completes
@@ -30844,6 +31331,8 @@ function searchKBByUrl(url) {
     if (document.getElementById('questionSearch')) document.getElementById('questionSearch').value = '';
     if (document.getElementById('similarQuestionSearch')) document.getElementById('similarQuestionSearch').value = '';
     if (document.getElementById('answerSearch')) document.getElementById('answerSearch').value = '';
+    if (document.getElementById('answerTypeSearch')) document.getElementById('answerTypeSearch').value = '';
+    clearKBSearchMultiSelects();
 
     // Trigger search
     searchKB();
