@@ -1816,8 +1816,13 @@
 }
 
 /* ---- 分类编辑表格 ---- */
+/* 固定布局 + 固定列宽：所有行的分割线严格对齐 */
+.mm-category-table {
+    table-layout: fixed;
+}
+
 .mm-category-table th:first-child {
-    width: 250px;
+    width: 320px;
 }
 
 .mm-category-table th:last-child {
@@ -1828,6 +1833,29 @@
 .mm-category-table td:last-child {
     text-align: right;
     white-space: nowrap;
+}
+
+/* 行间分割线：各行同一高度基准，颜色统一、视觉对齐 */
+.mm-category-table tbody td {
+    border-bottom: 1px solid #e8edf4;
+}
+
+/* 排序工具行：排序按钮 + 提示文字同行，避免按钮独占一行造成大面积空白 */
+.mm-sort-toolbar {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 14px;
+    padding: 8px 14px;
+    border-bottom: 1px solid #eef2f7;
+    background: #ffffff;
+}
+
+.mm-sort-toolbar .mm-order-hint {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
 }
 
 .mm-order-hint {
@@ -1905,26 +1933,65 @@
     outline-offset: 2px;
 }
 
-/* 分类名单元格：名字 + 计数同行 */
+/* 分类名单元格：名称多行显示，计数固定在名称区域右上角 */
 .mm-category-table td:first-child {
-    display: flex;
-    align-items: baseline;
-    gap: 6px;
+    position: relative;
     min-width: 0;
+    padding-right: 40px;
 }
 
-/* 分类名：无边框，悬停/编辑时才显示框 */
+/* 只读态分类名：完整显示，超长自动换行；双击进入编辑 */
+.mm-category-name {
+    display: block;
+    width: 100%;
+    padding: 4px 6px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.45;
+    color: #0f172a;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    white-space: normal;
+    cursor: text;
+}
+
+.mm-category-name:hover {
+    border-color: #e2e8f0;
+    background: #ffffff;
+}
+
+.mm-category-name:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+}
+
+/* 编辑态分类名（卡片视图 input / 表格视图 textarea 共用基础样式） */
 .mm-category-input {
-    height: 30px;
-    padding: 0 8px;
-    margin-left: -8px;
+    box-sizing: border-box;
+    min-height: 30px;
+    padding: 4px 6px;
     border: 1px solid transparent;
     border-radius: 6px;
     background: transparent;
     font-size: 13px;
     font-weight: 600;
+    line-height: 1.45;
     color: #0f172a;
     outline: none;
+}
+
+/* 表格视图中的编辑框：占满名称列，随内容自动增高换行 */
+.mm-category-table textarea.mm-category-input {
+    display: block;
+    width: 100%;
+    overflow: hidden;
+    resize: none;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    border-color: #2563eb;
+    background: #ffffff;
 }
 
 .mm-category-input:hover {
@@ -1939,7 +2006,9 @@
 }
 
 .mm-category-count {
-    flex: 0 0 auto;
+    position: absolute;
+    top: 10px;
+    right: 12px;
     font-size: 11px;
     color: #94a3b8;
     font-variant-numeric: tabular-nums;
@@ -2090,6 +2159,7 @@
 .mm-card-header .mm-category-input {
     flex: 1;
     min-width: 0;
+    height: 30px;
     margin-left: -8px;
 }
 
@@ -2176,6 +2246,12 @@
     }
 }
 
+@media (max-width: 1200px) {
+    .mm-category-table th:first-child {
+        width: 260px;
+    }
+}
+
 @media (max-width: 680px) {
     .mm-modal-content {
         max-width: calc(100vw - 16px);
@@ -2206,8 +2282,14 @@
         padding: 0 8px;
     }
 
-    .mm-category-input {
-        margin-left: 0;
+    .mm-sort-toolbar {
+        align-items: flex-start;
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    .mm-category-table th:first-child {
+        width: 180px;
     }
 }
 
@@ -4210,6 +4292,87 @@
     padding-top: 10px;
 }
 
+/* ===== 其他信息弹窗（替代内联窄面板） ===== */
+.sm-otherinfo-btn {
+    width: 100%;
+    white-space: nowrap;
+}
+
+#smOtherInfoModal.modal {
+    background-color: rgba(15, 23, 42, 0.28);
+    backdrop-filter: blur(8px);
+}
+
+#smOtherInfoModal .sm-otherinfo-modal-content {
+    width: 880px;
+    max-width: 94vw;
+    border-radius: 16px;
+    overflow: hidden;
+}
+
+#smOtherInfoModal .modal-body {
+    max-height: 68vh;
+    overflow-y: auto;
+    padding: 16px 20px 20px;
+}
+
+#smOtherInfoModal .modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.sm-otherinfo-modal-hint {
+    font-size: 12px;
+}
+
+.sm-otherinfo-modal-section {
+    margin: 4px 0 10px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #374151;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.sm-otherinfo-modal-section::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: #E5E7EB;
+}
+
+.sm-otherinfo-modal-section + .sm-otherinfo-grid {
+    margin-bottom: 18px;
+}
+
+.sm-otherinfo-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+}
+
+.sm-otherinfo-grid .sm-otherinfo-row {
+    margin-bottom: 0;
+}
+
+.sm-otherinfo-loading {
+    margin-bottom: 12px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: #EFF6FF;
+    color: #1D4ED8;
+    font-size: 12px;
+}
+
+@media (max-width: 640px) {
+    .sm-otherinfo-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
 #smartMappingView {
     padding-bottom: 0;
     font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, Segoe UI, Arial, sans-serif;
@@ -5696,35 +5859,76 @@ select.form-control {
 .kb-similar-picker-list {
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 8px;
 }
 
 .kb-similar-picker-row {
     display: grid;
     grid-template-columns: 34px minmax(0, 1fr) 36px;
-    gap: 9px;
-    align-items: center;
+    gap: 10px;
+    align-items: start;
+    min-width: 0;
+    padding: 7px;
+    border: 1px solid #e4e7ec;
+    border-radius: 8px;
+    background: #fff;
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.kb-similar-picker-row:hover {
+    border-color: #cbd5e1;
+    background: #fcfdff;
+}
+
+.kb-similar-picker-row:focus-within {
+    border-color: #93b4f5;
+    background: #f8fbff;
 }
 
 .kb-similar-picker-index {
-    color: #98a2b3;
+    display: grid;
+    width: 30px;
+    min-height: 30px;
+    margin-top: 5px;
+    place-items: center;
+    border-radius: 6px;
+    background: #eef4ff;
+    color: #365b9d;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-    text-align: center;
+    font-size: 11px;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
 }
 
 .kb-similar-picker-row textarea {
+    box-sizing: border-box;
     width: 100%;
+    min-width: 0;
     min-height: 40px;
     height: 40px;
     margin: 0;
-    resize: vertical;
-    line-height: 1.4;
+    padding: 9px 10px;
+    resize: none;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: #1d2939;
+    font-size: 13px;
+    line-height: 1.55;
+}
+
+.kb-similar-picker-row textarea:focus {
+    border-color: #b8cdf7;
+    outline: none;
+    background: #fff;
 }
 
 .kb-similar-picker-remove {
     width: 36px;
     min-height: 36px;
+    margin-top: 2px;
     padding: 7px !important;
 }
 
@@ -5757,6 +5961,22 @@ select.form-control {
     .kb-similar-picker-search {
         flex-basis: 100%;
         margin-left: 0;
+    }
+
+    .kb-similar-picker-row {
+        grid-template-columns: 28px minmax(0, 1fr) 34px;
+        gap: 6px;
+        padding: 5px;
+    }
+
+    .kb-similar-picker-index {
+        width: 26px;
+    }
+
+    .kb-similar-picker-remove {
+        width: 34px;
+        min-height: 34px;
+        padding: 6px !important;
     }
 
     .kb-similar-picker-search .modern-input {
@@ -7035,6 +7255,17 @@ body.kb-embed-blocked {
     gap: 8px;
 }
 
+.kb-compare-import-panel > .kb-compare-panel-head:not(.kb-compare-summary-head) {
+    flex-direction: row;
+    overflow-wrap: anywhere;
+}
+
+.kb-compare-import-tools {
+    flex: none;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+}
+
 .kb-compare-id-input {
     width: 100%;
     min-height: 150px;
@@ -7283,6 +7514,13 @@ body.kb-embed-blocked {
 .kb-compare-badge.is-diff {
     color: #92400E;
     background: #FEF3C7;
+}
+
+.kb-compare-badge.is-deleting {
+    color: #B91C1C;
+    background: #FEE2E2;
+    border: 1px solid #FCA5A5;
+    font-weight: 800;
 }
 
 .kb-compare-badge.is-base {

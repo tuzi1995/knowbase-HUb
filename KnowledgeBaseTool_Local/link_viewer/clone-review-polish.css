@@ -1,0 +1,462 @@
+/* 新品录入：克隆后差异校验工作台 · 整体视觉优化（网页端桌面） */
+.new-product-entry-review-inline {
+  --review-ink: #172b45;
+  --review-muted: #64748b;
+  --review-line: #dce5ef;
+  --review-canvas: #f5f8fc;
+  --review-blue: #225fba;
+  color: var(--review-ink);
+}
+
+/* ---------- 卡片画布 ---------- */
+.new-product-entry-review-inline .clone-review-dialog { background: var(--review-canvas); }
+
+/* ---------- 头部 ---------- */
+.new-product-entry-review-inline .clone-review-header {
+  min-height: 62px;
+  padding: 13px 20px;
+  border-bottom: 1px solid var(--review-line);
+  background: #fff;
+}
+
+.new-product-entry-review-inline .clone-review-header h3 {
+  margin: 0;
+  color: var(--review-ink);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -.02em;
+}
+
+.new-product-entry-review-inline .clone-review-header p {
+  margin: 4px 0 0;
+  color: var(--review-muted);
+  font-size: 12px;
+}
+
+/* ---------- 流程步骤条：序号徽章 + 完成打勾 + 当前高亮 ---------- */
+.new-product-entry-review-inline .clone-review-flow {
+  list-style: none;
+  counter-reset: review-step;
+  gap: 2px 0;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--review-line);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 12px;
+}
+
+.new-product-entry-review-inline .clone-review-flow li {
+  counter-increment: review-step;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 12px 3px 8px;
+  border-right: 1px solid #e8edf4;
+  color: var(--review-muted);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.new-product-entry-review-inline .clone-review-flow li:last-child { border-right: 0; }
+
+.new-product-entry-review-inline .clone-review-flow li::before {
+  content: counter(review-step);
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #edf1f6;
+  color: #8496aa;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.new-product-entry-review-inline .clone-review-flow li.is-complete { color: #3d6b4f; }
+
+.new-product-entry-review-inline .clone-review-flow li.is-complete::before {
+  content: "\2713";
+  background: #e5f3ea;
+  color: #1a7f37;
+}
+
+.new-product-entry-review-inline .clone-review-flow li.is-active {
+  color: var(--review-blue);
+  font-weight: 600;
+}
+
+.new-product-entry-review-inline .clone-review-flow li.is-active::before {
+  background: var(--review-blue);
+  color: #fff;
+  box-shadow: 0 0 0 3px rgba(34, 95, 186, .16);
+}
+
+/* ---------- 运行时状态条 ---------- */
+.new-product-entry-review-inline .clone-review-runtime {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border: 1px solid #d4e4fa;
+  border-radius: 7px;
+  background: #edf5ff;
+  color: #334e68;
+  font-size: 12px;
+}
+
+.new-product-entry-review-inline .clone-review-runtime::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3b82c4;
+  box-shadow: 0 0 0 3px rgba(59, 130, 196, .18);
+}
+
+.new-product-entry-review-inline .clone-review-runtime.is-error {
+  border-color: #f0c4bd;
+  background: #fff4f2;
+  color: #9f2d20;
+}
+
+.new-product-entry-review-inline .clone-review-runtime.is-error::before {
+  background: #cf4a3c;
+  box-shadow: 0 0 0 3px rgba(207, 74, 60, .16);
+}
+
+/* ---------- 批次汇总：9 项一行均分 ---------- */
+.new-product-entry-review-inline .clone-review-summary {
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+  margin-bottom: 10px;
+  padding: 11px 8px;
+  border: 1px solid var(--review-line);
+  border-bottom: 1px solid var(--review-line);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 2px 6px rgba(23, 43, 69, .025);
+}
+
+.new-product-entry-review-inline .clone-review-summary div { padding: 0 9px; }
+.new-product-entry-review-inline .clone-review-summary dt { font-size: 11px; }
+.new-product-entry-review-inline .clone-review-summary dd { margin-top: 3px; font-size: 17px; color: #1f344d; }
+
+/* 语义色：警示 > 行动 > 完成 */
+.new-product-entry-review-inline .clone-review-summary div:nth-child(3) dd { color: var(--review-blue); }
+.new-product-entry-review-inline .clone-review-summary div:nth-child(4) dd { color: #b42318; }
+.new-product-entry-review-inline .clone-review-summary div:nth-child(5) dd { color: #b45309; }
+.new-product-entry-review-inline .clone-review-summary div:nth-child(6) dd { color: var(--review-blue); }
+.new-product-entry-review-inline .clone-review-summary div:nth-child(7) dd { color: #9a3412; }
+.new-product-entry-review-inline .clone-review-summary div:nth-child(8) dd { color: var(--review-blue); font-weight: 800; }
+.new-product-entry-review-inline .clone-review-summary div:nth-child(9) dd { color: #15803d; }
+
+/* ---------- 规则区：不限高度，全部平铺，便于人工审核 ---------- */
+.new-product-entry-review-inline .clone-review-rules {
+  max-height: none;
+  margin-bottom: 10px;
+  padding: 12px;
+  border: 1px solid var(--review-line);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.new-product-entry-review-inline .clone-review-rule-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  overflow-x: visible;
+}
+
+.new-product-entry-review-inline .clone-review-rule {
+  flex: 1 1 240px;
+  min-width: 240px;
+}
+
+.new-product-entry-review-inline .clone-review-rules > * + * { margin-top: 12px; }
+.new-product-entry-review-inline .clone-review-rules-head { margin-bottom: 8px; }
+.new-product-entry-review-inline .clone-review-rules-head strong { color: var(--review-ink); font-size: 12.5px; }
+.new-product-entry-review-inline .clone-review-rules-head span { color: var(--review-muted); font-size: 11.5px; }
+
+.new-product-entry-review-inline .clone-review-parameter-rules,
+.new-product-entry-review-inline .clone-review-catalog-audit {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #e8eef5;
+}
+
+.new-product-entry-review-inline .clone-review-rule { border-radius: 7px; background: #f8fbff; }
+
+/* 差异说明编辑器 */
+.new-product-entry-review-inline .clone-review-difference-editor { border-radius: 8px; }
+
+.new-product-entry-review-inline .clone-review-difference-editor-head strong {
+  color: var(--review-ink);
+  font-size: 13px;
+}
+
+.new-product-entry-review-inline .clone-review-difference-editor-head div > span,
+.new-product-entry-review-inline .clone-review-difference-editor-footer span {
+  color: var(--review-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.new-product-entry-review-inline .clone-review-difference-editor-version {
+  padding: 2px 9px;
+  border: 1px solid #d4e4fa;
+  border-radius: 999px;
+  background: #edf5ff;
+  color: var(--review-blue);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.new-product-entry-review-inline .clone-review-difference-editor textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid #d4deea;
+  border-radius: 7px;
+  background: #fff;
+  color: #243b53;
+  font-size: 12.5px;
+  line-height: 1.65;
+  resize: vertical;
+}
+
+/* ---------- 列表 + 详情布局 ---------- */
+.new-product-entry-review-inline .clone-review-layout {
+  min-height: 420px;
+  height: auto;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(310px, .88fr) minmax(0, 1.12fr);
+  gap: 10px;
+  overflow: hidden;
+}
+
+.new-product-entry-review-inline .clone-review-list,
+.new-product-entry-review-inline .clone-review-detail {
+  border: 1px solid var(--review-line);
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 2px 8px rgba(23, 43, 69, .035);
+}
+
+/* ---------- 列表面板 ---------- */
+.new-product-entry-review-inline .clone-review-list-toolbar {
+  min-height: 0;
+  padding: 12px;
+  border-bottom: 1px solid #e9eef5;
+  background: #fff;
+}
+
+.new-product-entry-review-inline .clone-review-list-title { align-items: center; margin-bottom: 9px; }
+
+.new-product-entry-review-inline .clone-review-list-title strong {
+  color: var(--review-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.new-product-entry-review-inline .clone-review-list-filters { justify-content: flex-start; gap: 8px; }
+.new-product-entry-review-inline .clone-review-filter-field { flex-basis: auto; gap: 4px; font-size: 11px; }
+
+.new-product-entry-review-inline .clone-review-filter-field select,
+.new-product-entry-review-inline .clone-review-filter-field input {
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid #d4deea;
+  border-radius: 6px;
+  background: #fff;
+  color: #243b53;
+  font: inherit;
+}
+
+.new-product-entry-review-inline .clone-review-id-filter input { width: 128px; }
+.new-product-entry-review-inline .clone-review-pending-filter { gap: 6px; font-size: 11.5px; }
+
+.new-product-entry-review-inline .clone-review-table-wrap { flex: 1 1 auto; overflow: auto; }
+
+.new-product-entry-review-inline .clone-review-table thead th {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: #f5f8fc;
+  color: #566b83;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.new-product-entry-review-inline .clone-review-table td { padding-top: 10px; padding-bottom: 10px; font-size: 12px; }
+
+.new-product-entry-review-inline .clone-review-item-row:hover td { background: #f6f9fd; }
+.new-product-entry-review-inline .clone-review-item-row.is-selected td { background: #edf5ff; }
+.new-product-entry-review-inline .clone-review-item-row.is-selected td:first-child { box-shadow: inset 3px 0 #3678cc; }
+
+.new-product-entry-review-inline .clone-review-table td:first-child { width: 58px; }
+
+.new-product-entry-review-inline .clone-review-table td strong {
+  display: block;
+  color: #1d4ed8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.new-product-entry-review-inline .clone-review-table td span { color: #52657a; font-size: 12px; }
+.new-product-entry-review-inline .clone-review-risk { font-size: 11px; }
+
+/* ---------- 详情面板 ---------- */
+.new-product-entry-review-inline .clone-review-detail {
+  padding: 15px 16px;
+  border-left: 1px solid var(--review-line);
+  background: #fff;
+}
+
+.new-product-entry-review-inline .clone-review-detail-head {
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 2px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #eef2f7;
+}
+
+.new-product-entry-review-inline .clone-review-detail-head > div { min-width: 0; }
+
+.new-product-entry-review-inline .clone-review-detail-head strong {
+  display: block;
+  color: var(--review-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.new-product-entry-review-inline .clone-review-detail-head small {
+  display: block;
+  margin-top: 2px;
+  color: var(--review-muted);
+  font-size: 11.5px;
+}
+
+.new-product-entry-review-inline .clone-review-detail section { padding: 13px 0; }
+.new-product-entry-review-inline .clone-review-detail section + section { border-top: 1px solid #eef2f7; }
+
+.new-product-entry-review-inline .clone-review-detail h4 {
+  margin: 0 0 8px;
+  color: var(--review-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* 知识原文：问题 / 答案卡片 */
+.new-product-entry-review-inline .clone-review-question {
+  margin: 0 0 6px;
+  padding: 9px 12px;
+  border: 1px solid #e3ecf5;
+  border-radius: 7px;
+  background: #f8fbff;
+  color: #243b53;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+
+.new-product-entry-review-inline .clone-review-answer {
+  padding: 10px 12px;
+  border: 1px solid var(--review-line);
+  border-radius: 7px;
+  background: #fff;
+  color: #40566d;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+/* 差异证据：卡片 + 左色条 */
+.new-product-entry-review-inline .clone-review-evidence {
+  margin-bottom: 8px;
+  padding: 9px 12px 9px 11px;
+  border: 1px solid var(--review-line);
+  border-left: 3px solid var(--review-blue);
+  border-radius: 7px;
+  background: #fbfdff;
+}
+
+.new-product-entry-review-inline .clone-review-evidence:last-child { margin-bottom: 0; }
+.new-product-entry-review-inline .clone-review-evidence b { color: var(--review-ink); font-size: 13px; }
+
+.new-product-entry-review-inline .clone-review-evidence > span {
+  display: inline-block;
+  margin: 0 0 0 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #edf5ff;
+  color: var(--review-blue);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.new-product-entry-review-inline .clone-review-evidence p {
+  margin: 5px 0 0;
+  color: var(--review-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/* 人工决定 */
+.new-product-entry-review-inline .clone-review-decision-actions { margin-top: 10px; }
+.new-product-entry-review-inline .clone-review-decision-actions .action-btn { min-height: 32px; border-radius: 6px; }
+
+/* 候选知识命中徽章 */
+.new-product-entry-review-inline .clone-review-candidate-evidence span {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.new-product-entry-review-inline .clone-review-candidate-evidence span.is-match {
+  background: #e8f5ec;
+  color: #25643c;
+}
+
+.new-product-entry-review-inline .clone-review-candidate-evidence span.is-miss {
+  background: #f1f4f8;
+  color: #7d8ea1;
+}
+
+/* ---------- 底部操作区 ---------- */
+.new-product-entry-review-inline .clone-review-footer {
+  min-height: 58px;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--review-line);
+  background: #fff;
+}
+
+.new-product-entry-review-inline .clone-review-footer-status {
+  flex: 1 1 260px;
+  color: #52657a;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.new-product-entry-review-inline .clone-review-footer button { min-height: 34px; border-radius: 6px; white-space: nowrap; }
+.new-product-entry-review-inline .clone-review-coverage { color: #40566d; }
+
+/* ---------- 桌面窄屏适配（仅缩放密度，不做移动端布局） ---------- */
+@media (max-width: 1180px) {
+  .new-product-entry-review-inline .clone-review-summary div { padding: 0 6px; }
+  .new-product-entry-review-inline .clone-review-summary dd { font-size: 15px; }
+  .new-product-entry-review-inline .clone-review-layout { grid-template-columns: minmax(280px, .85fr) minmax(0, 1.15fr); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .new-product-entry-review-inline *,
+  .new-product-entry-review-inline *::before,
+  .new-product-entry-review-inline *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+}

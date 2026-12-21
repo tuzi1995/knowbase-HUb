@@ -217,10 +217,10 @@ class KBBatchUpdateApiTests(unittest.TestCase):
         operation_ids = {json.loads(item['change_meta'])['operation_id'] for item in modifications}
         self.assertEqual(len(operation_ids), 1)
         changed_fields = json.loads(modifications[0]['change_meta'])['changed_fields']
-        self.assertIn('kb_tags', changed_fields)
+        self.assertNotIn('kb_tags', changed_fields)
         self.assertIn('question_type', changed_fields)
 
-    def test_tag_only_batch_update_is_versioned_and_audited(self):
+    def test_tag_only_batch_update_does_not_create_content_revision(self):
         before_update_time = self.remote.tables['knowledge_base_v1'][0]['update_time']
         response = self.client.post('/api/kb/batch-update', json={
             'ids': ['KB-001'],
@@ -235,11 +235,10 @@ class KBBatchUpdateApiTests(unittest.TestCase):
         self.assertEqual(payload['skipped_ids'], [])
         self.assertTrue(payload['mod_log_ok'])
         modifications = self.remote.tables['knowledge_base_modifications']
-        self.assertEqual(len(modifications), 1)
-        self.assertEqual(self.remote.tables['knowledge_base_v1'][0]['review_status'], 'modifying')
-        self.assertNotEqual(self.remote.tables['knowledge_base_v1'][0]['update_time'], before_update_time)
-        meta = json.loads(modifications[0]['change_meta'])
-        self.assertEqual(meta['changed_fields'], ['kb_tags'])
+        self.assertEqual(modifications, [])
+        self.assertEqual(self.remote.tables['knowledge_base_v1'][0]['review_status'], 'unadjusted')
+        self.assertEqual(self.remote.tables['knowledge_base_v1'][0]['update_time'], before_update_time)
+        self.assertEqual(self.remote.tables['knowledge_base_v1'][0]['content_version'], 1)
 
         tag_names = {row['id']: row['name'] for row in self.remote.tables['kb_tags']}
         saved_tags = {

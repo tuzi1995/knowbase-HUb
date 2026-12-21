@@ -64,6 +64,12 @@ def _rows_by_id(rows):
 def _connect(db_path):
     if is_test_process():
         db_path = validate_test_sqlite_path(db_path, os.path.dirname(os.path.abspath(__file__)))
+    from production_runtime import production_enabled
+    if production_enabled():
+        from pathlib import Path
+        con = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=rw', uri=True)
+        con.row_factory = sqlite3.Row
+        return con
     con = sqlite3.connect(db_path)
     con.row_factory = sqlite3.Row
     con.execute('''CREATE TABLE IF NOT EXISTS kb_v1_sync_snapshots (

@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import server
@@ -48,6 +49,66 @@ class KBDuplicateCheckTests(unittest.TestCase):
         self.assertIn('主刷', terms)
         self.assertIn('风道', terms)
         self.assertIn('毛发', terms)
+
+    @patch.object(server, '_sm_load_embedding_config', return_value={'model': 'test'})
+    @patch.object(server, '_sm_get_embeddings', return_value=[[1.0, 0.0], [0.0, 1.0]])
+    @patch.object(server, '_sm_load_cached_embeddings', return_value={
+        'intent-empty': [1.0, 0.0],
+        'answer-empty': [0.0, 1.0],
+        'intent-sweeper': [1.0, 0.0],
+        'answer-sweeper': [0.0, 1.0],
+        'intent-washer': [1.0, 0.0],
+        'answer-washer': [0.0, 1.0],
+    })
+    def test_retrieval_defaults_blank_categories_and_excludes_other_categories(
+        self, _cached, _embeddings, _config,
+    ):
+        indexes = [
+            SimpleNamespace(
+                question_wiki_id='KB-EMPTY', index_status='ready', question='扫地机主刷问题',
+                answer='清理主刷', similar_questions_json='[]', product_category_name='',
+                product_names_json='["G30"]', source_update_time='', intent_cache_key='intent-empty',
+                content_cache_keys_json='["answer-empty"]', topic_terms_json='[]',
+            ),
+            SimpleNamespace(
+                question_wiki_id='KB-SWEEPER', index_status='ready', question='扫地机主刷问题',
+                answer='清理主刷', similar_questions_json='[]', product_category_name='扫地机',
+                product_names_json='["G30"]', source_update_time='', intent_cache_key='intent-sweeper',
+                content_cache_keys_json='["answer-sweeper"]', topic_terms_json='[]',
+            ),
+            SimpleNamespace(
+                question_wiki_id='KB-WASHER', index_status='ready', question='扫地机主刷问题',
+                answer='清理主刷', similar_questions_json='[]', product_category_name='洗衣机',
+                product_names_json='["G30"]', source_update_time='', intent_cache_key='intent-washer',
+                content_cache_keys_json='["answer-washer"]', topic_terms_json='[]',
+            ),
+        ]
+        query = SimpleNamespace(filter=lambda *_args: SimpleNamespace(all=lambda: indexes))
+        task = SimpleNamespace(
+            library='knowledge_base_v1', product_category_name='', product_names_json='["G30"]',
+            question='主刷问题', answer='清理主刷', top_k=20,
+        )
+
+        with server.app.app_context():
+            with patch.object(server.KBDuplicateRetrievalIndex, 'query', query):
+                candidates, metadata = server._kd_retrieve_candidates(task)
+
+        self.assertEqual({item['question_wiki_id'] for item in candidates}, {'KB-EMPTY', 'KB-SWEEPER'})
+        self.assertEqual(metadata['embedding_error'], '')
+
+    @patch.object(server, '_kd_run_ai_coverage')
+    @patch.object(server, '_kd_retrieve_candidates')
+    @patch.object(server, '_kd_sync_index', return_value={'embedding_error': 'provider unavailable'})
+    def test_worker_stops_when_embedding_is_unavailable(self, _sync, retrieve, _ai):
+        with server.app.app_context():
+            self._create_task('embedding-failure')
+            server._kd_run_task('test-duplicate-embedding-failure')
+            task = server.KBDuplicateCheckTask.query.get('test-duplicate-embedding-failure')
+
+        self.assertEqual(task.status, 'failed')
+        self.assertIn('Embedding 不可用', task.message)
+        retrieve.assert_not_called()
+        _ai.assert_not_called()
 
     def test_ai_contract_rejects_unknown_relationship(self):
         candidates = [{'question_wiki_id': 'ICWIKI001'}]
@@ -180,6 +241,22 @@ class KBDuplicateCheckTests(unittest.TestCase):
         self.assertEqual(job.status, 'done')
         self.assertEqual(job.done, 6003)
         self.assertEqual(job.cache_hits, 120)
+
+    def test_completion_requires_proof_of_the_bound_save(self):
+        with server.app.app_context():
+            self._create_task('proof-required')
+            task = server.db.session.get(server.KBDuplicateCheckTask, 'test-duplicate-proof-required')
+            task.human_decision = 'update_existing'
+            task.selected_source_ids_json = '["KB-001"]'
+            task.status = 'pending_action'
+            server.db.session.commit()
+            client = SimpleNamespace(select_all=lambda *args, **kwargs: [{'question_wiki_id': 'KB-OTHER'}])
+            with patch.object(server, 'get_supabase_client', return_value=client):
+                response = server.app.test_client().post('/api/kb/duplicate-check/complete-after-save', json={
+                    'task_id': task.task_id, 'question_wiki_id': 'KB-OTHER',
+                })
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(server.db.session.get(server.KBDuplicateCheckTask, task.task_id).status, 'pending_action')
 
 
 if __name__ == '__main__':

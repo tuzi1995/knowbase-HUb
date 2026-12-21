@@ -55,6 +55,8 @@ test('editor tag dropdown preserves manual tags and integrates with dirty state 
             const __kbEditSyncTemplateReferenceUi = () => {};
             const __kbEditRenderReferenceCandidates = () => {};
             const __kbEditApplyProductsToForm = () => {};
+            const __kbEditSyncAnswerType = () => {};
+            const __kbEditSyncProductCategoryFromNames = () => {};
             async function api(path) {
                 const response = await fetch('/api' + path);
                 if (!response.ok) throw new Error('Tag request failed');

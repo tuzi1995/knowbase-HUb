@@ -10,7 +10,8 @@
   
   <!-- 原有样式 -->
   <link rel="stylesheet" href="styles.css?v=68">
-  <link rel="stylesheet" href="extra_styles.css?v=125">
+  <link rel="stylesheet" href="extra_styles.css?v=130">
+  <link rel="stylesheet" href="clone-review-polish.css?v=3">
   <!-- 滚动性能优化 -->
   <link rel="stylesheet" href="scroll-performance.css?v=4">
   <!-- 加载状态提示样式 -->
@@ -23,6 +24,29 @@
   <!-- 加载状态管理器 -->
   <script src="loading-manager.js?v=1"></script>
   <style>
+    .kb-compare-summary-switch {
+        display: inline-flex;
+        padding: 3px;
+        gap: 3px;
+        border: 1px solid var(--border, #d7dee8);
+        border-radius: 9px;
+        background: var(--muted, #f3f5f8);
+    }
+    .kb-compare-summary-switch button {
+        border: 0;
+        border-radius: 6px;
+        padding: 6px 12px;
+        color: var(--muted-foreground, #667085);
+        background: transparent;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+    .kb-compare-summary-switch button.is-active {
+        color: var(--foreground, #172033);
+        background: var(--card, #fff);
+        box-shadow: 0 1px 3px #1018281a;
+        font-weight: 600;
+    }
     /* Markdown Editor Styles */
     .markdown-editor-container {
         border: 1px solid #ccc;
@@ -682,10 +706,20 @@
                     <div class="kb-compare-summary-shell">
                         <div class="kb-compare-panel-head kb-compare-summary-head">
                             <div>
-                                <h3>差异摘要</h3>
+                                <h3 id="kbCompareSummaryTitle">差异摘要</h3>
                                 <p id="kbCompareResultMeta">等待导入 ID。</p>
                             </div>
                             <div class="kb-compare-result-tools">
+                                <div id="kbCompareSummaryMode" class="kb-compare-summary-switch" role="group" aria-label="摘要类型">
+                                    <button type="button" id="kbCompareDiffModeBtn" class="is-active" aria-pressed="true" onclick="setKBCompareSummaryMode('diff')">差异摘要</button>
+                                    <button type="button" id="kbCompareSameModeBtn" aria-pressed="false" onclick="setKBCompareSummaryMode('same')">相同摘要</button>
+                                </div>
+                                <select id="kbCompareSameField" class="input-modern" onchange="renderKBCompareResults()" aria-label="相同摘要字段">
+                                    <option value="question">按问题划分</option>
+                                    <option value="answer">按答案划分</option>
+                                    <option value="product_name">按型号划分</option>
+                                </select>
+                                <button type="button" class="action-btn btn-sm" onclick="openKBCompareMissingModels()">查看缺失的型号</button>
                                 <label class="kb-compare-toggle">
                                     <input type="checkbox" id="kbCompareOnlyDiffs" checked onchange="renderKBCompareResults()">
                                     只看差异字段
@@ -1031,7 +1065,10 @@
                         </section>
 
                         <section id="modelMappingCategoriesView" class="mm-categories-view" role="tabpanel" aria-labelledby="modelMappingCategoriesViewBtn" hidden>
-                            <p class="mm-order-hint">使用右侧 ↑ / ↓ 调整分类顺序，完成后点击“保存配置”。此顺序同步用于矩阵筛选、映射标签和分类复制。搜索时仍按完整列表相邻位置移动。</p>
+                            <div class="mm-sort-toolbar">
+                                <button type="button" onclick="sortMappingCategoriesByName()" class="action-btn btn-sm" title="按中文拼音和数字自然顺序排列全部映射分类"><i class="fas fa-sort-alpha-down" aria-hidden="true"></i> 按名称自动排序</button>
+                                <p class="mm-order-hint">可按名称自动排序，或使用右侧 ↑ / ↓ 调整顺序，完成后点击“保存配置”。此顺序同步用于矩阵筛选、映射标签和分类复制。搜索时自动排序作用于全部分类，↑ / ↓ 按完整列表相邻位置移动。</p>
+                            </div>
                             <div class="mm-category-table-wrap custom-scrollbar">
                                 <table class="mm-table mm-category-table">
                                     <thead><tr><th scope="col">映射分类</th><th scope="col">已映射型号</th><th scope="col">操作</th></tr></thead>
@@ -2602,6 +2639,10 @@
                     <label class="mod-filter-field mod-filter-field-compact">
                         <input type="datetime-local" id="modEndTime" name="modEndTime" class="form-control" aria-label="修改记录结束时间">
                     </label>
+                    <label class="inline-check-label mod-inline-pill" title="勾选后，每个 KB 导出所选时间范围内最后一次修改后的内容；不勾选时导出当前最新内容。">
+                        <input type="checkbox" id="modSmartMergeRangeSnapshot">
+                        导出时间范围内的版本
+                    </label>
                     <label class="inline-check-label mod-inline-pill">
                         <input type="checkbox" id="modDupOnlyToggle" onchange="loadModifications(1)">
                         仅重复编号
@@ -3117,6 +3158,22 @@
         </div>
         <div class="modal-footer">
             <button onclick="smCloseTextModal()" class="action-btn">关闭</button>
+        </div>
+    </div>
+  </div>
+
+  <div id="smOtherInfoModal" class="modal">
+    <div class="modal-content sm-otherinfo-modal-content">
+        <div class="modal-header">
+            <h3 id="smOtherInfoModalTitle">其他信息</h3>
+            <button class="close-modal-btn" onclick="smCloseOtherInfoModal()">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div id="smOtherInfoModalBody"></div>
+        </div>
+        <div class="modal-footer">
+            <span class="text-muted sm-otherinfo-modal-hint">修改会自动保存到对比缓存</span>
+            <button onclick="smCloseOtherInfoModal()" class="primary-btn">完成</button>
         </div>
     </div>
   </div>
@@ -4682,7 +4739,7 @@ G10 系列: G10S, G10S Pro"></textarea>
     </div>
 
     <script src="comparison_matrix.js?v=10"></script>
-<script src="app_v8.js?v=2026120201"></script>
+<script src="app_v8.js?v=20261216-otherinfo-modal"></script>
 
   <!-- Outside the scrolling filter row so the dropdown is never clipped. -->
   <div id="kbTagFilterDropdown" class="kb-tag-filter-dropdown" role="dialog" aria-labelledby="kbTagFilterTitle" hidden>

@@ -129,7 +129,7 @@ class ModificationTagDiffTests(unittest.TestCase):
 
         self.assertEqual(_compute_mod_changed_fields(before, after), ['products'])
 
-    def test_tag_endpoint_saves_tags_and_modification_record_atomically(self):
+    def test_tag_endpoint_saves_tags_without_content_modification_record(self):
         client = _TagClient()
         server.app.config.update(TESTING=True, LOGIN_DISABLED=True)
 
@@ -142,11 +142,9 @@ class ModificationTagDiffTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertTrue(response.get_json()['changed'])
-        self.assertEqual(client.inserted_tables, ['kb_item_tags', 'knowledge_base_modifications'])
-        self.assertEqual(client.kb['content_version'], 2)
-        self.assertEqual(len(client.modifications), 1)
-        meta = server._parse_change_meta(client.modifications[0]['change_meta'])
-        self.assertEqual(meta['changed_fields'], ['kb_tags'])
+        self.assertEqual(client.inserted_tables, ['kb_item_tags'])
+        self.assertEqual(client.kb['content_version'], 1)
+        self.assertEqual(client.modifications, [])
 
     def test_json_list_string_and_list_are_equal(self):
         before = _snapshot_mod_fields({

@@ -393,7 +393,11 @@ def _source_snapshot(source: dict[str, Any]) -> dict[str, Any]:
 def connect_sqlite(database_path: str | Path) -> sqlite3.Connection:
     if is_test_process():
         database_path = validate_test_sqlite_path(database_path, Path(__file__).resolve().parent)
-    connection = sqlite3.connect(str(database_path))
+    from production_runtime import production_enabled
+    if production_enabled():
+        connection = sqlite3.connect(Path(database_path).resolve().as_uri() + '?mode=rw', uri=True)
+    else:
+        connection = sqlite3.connect(str(database_path))
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection

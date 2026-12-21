@@ -18,6 +18,7 @@ class Element {
   append(element) { this.children.push(element); }
   replaceChildren(element) { this.options = [element]; }
   add(element) { this.options.push(element); }
+  addEventListener() {}
   setAttribute() {}
   querySelector() { return null; }
   scrollIntoView() {}
@@ -33,7 +34,7 @@ function setup() {
       createTextNode: text => ({ textContent: text }), querySelectorAll: () => [] },
     Option: class { constructor(text, value) { this.text = text; this.value = value; } },
     api: async () => ({ mappings: structuredClone(state.mappings), category_order: [...state.category_order] }),
-    clearKBCache: () => state.clears++, confirm: () => true,
+    clearKBCache: () => state.clears++, confirm: () => true, showToast() {},
   });
   vm.runInContext(helpers + '\n' + editor, context);
   vm.runInContext(source.slice(source.indexOf('function renderMatrixMappingCategorySelect('),
@@ -89,4 +90,29 @@ test('legacy response falls back to name order and new categories append', () =>
   const { context } = setup();
   assert.deepEqual(Array.from(context.orderedMappingCategories({ Z: [], A: [], B: [] }, ['Z', 'missing', 'Z'])), ['Z', 'A', 'B']);
   assert.deepEqual(Array.from(context.orderedMappingCategories({ Z: [], A: [] })), ['A', 'Z']);
+});
+
+test('automatic name sorting uses Chinese collation and natural model numbers across the full list', () => {
+  const { context, elements, names } = setup();
+  const mappings = {
+    '洗地机｜A30 系列': ['A30'],
+    '扫地机｜P30 系列': ['P30'],
+    '扫地机｜P2 系列': ['P2'],
+    '扫地机｜P10 系列': ['P10'],
+    '扫地机｜G 系列': ['G10'],
+  };
+  vm.runInContext('modelMappings = ' + JSON.stringify(mappings)
+    + '; modelMappingCategoryOrder = ' + JSON.stringify(Object.keys(mappings)), context);
+  elements.get('modelMappingSearch').value = 'P30';
+  context.sortMappingCategoriesByName();
+  assert.deepEqual(names(), ['扫地机｜P30 系列']);
+  elements.get('modelMappingSearch').value = '';
+  context.renderModelMappingTable();
+  const expected = ['扫地机｜G 系列', '扫地机｜P2 系列', '扫地机｜P10 系列', '扫地机｜P30 系列', '洗地机｜A30 系列'];
+  assert.deepEqual(names(), expected);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(modelMappings)', context)), mappings);
+  context.sortMappingCategoriesByName();
+  assert.deepEqual(names(), expected);
+  context.moveMappingCategory('扫地机｜P30 系列', -1);
+  assert.deepEqual(names(), [expected[0], expected[1], expected[3], expected[2], expected[4]]);
 });

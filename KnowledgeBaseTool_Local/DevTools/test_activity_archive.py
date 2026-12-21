@@ -44,6 +44,8 @@ class InMemoryKnowledgeClient:
             'link_previews': [],
             'knowledge_base_modifications': [],
         }
+        self.fail_delete_table_once = ''
+        self.raise_delete_table_once = ''
 
     @staticmethod
     def _in_values(value):
@@ -79,6 +81,12 @@ class InMemoryKnowledgeClient:
         return response
 
     def delete(self, table, filters):
+        if self.raise_delete_table_once == table:
+            self.raise_delete_table_once = ''
+            raise RuntimeError(f'{table} 请求中断')
+        if self.fail_delete_table_once == table:
+            self.fail_delete_table_once = ''
+            return FakeResponse(500, text=f'{table} 暂时不可用')
         rows = self.tables.setdefault(table, [])
         self.tables[table] = [row for row in rows if not self._matches(row, filters)]
         return FakeResponse(200)
@@ -169,6 +177,54 @@ class ActivityArchiveApiTests(unittest.TestCase):
         })
         self.assertEqual(second_restore.status_code, 409)
 
+    def test_restore_failure_can_resume_without_duplicate_content_or_audit(self):
+        archived = self.client.post('/api/kb/activity-archives', json={
+            'batch_name': self.batch_name,
+            'ids': ['ACT-001'],
+            'expected_count': 1,
+            'confirm_archive': True,
+        })
+        self.assertEqual(archived.status_code, 200, archived.get_data(as_text=True))
+        batch_id = archived.get_json()['batch_id']
+
+        restore_tags = server._activity_archive_restore_tags
+        attempts = {'count': 0}
+
+        def fail_once_then_restore(client, wiki_id, tag_names):
+            attempts['count'] += 1
+            if attempts['count'] == 1:
+                raise RuntimeError('标签服务暂时失败')
+            return restore_tags(client, wiki_id, tag_names)
+
+        with patch.object(server, '_activity_archive_restore_tags', side_effect=fail_once_then_restore):
+            failed = self.client.post(f'/api/kb/activity-archives/{batch_id}/restore', json={
+                'confirm_restore': True,
+            })
+            self.assertEqual(failed.status_code, 500, failed.get_data(as_text=True))
+            self.assertEqual(len(self.remote.tables['knowledge_base_v1']), 1)
+
+            with server.app.app_context():
+                batch = server.db.session.get(server.ActivityArchiveBatch, batch_id)
+                self.assertEqual(batch.status, 'restore_failed')
+                self.assertIsNone(batch.restored_at)
+
+            retried = self.client.post(f'/api/kb/activity-archives/{batch_id}/restore', json={
+                'confirm_restore': True,
+            })
+
+        self.assertEqual(retried.status_code, 200, retried.get_data(as_text=True))
+        self.assertEqual(len(self.remote.tables['knowledge_base_v1']), 1)
+        self.assertEqual(len(self.remote.tables['kb_item_tags']), 1)
+        restore_audits = [
+            row for row in self.remote.tables['knowledge_base_modifications']
+            if row.get('change_type') == 'activity_restore'
+        ]
+        self.assertEqual(len(restore_audits), 1)
+        with server.app.app_context():
+            batch = server.db.session.get(server.ActivityArchiveBatch, batch_id)
+            self.assertEqual(batch.status, 'restored')
+            self.assertIsNotNone(batch.restored_at)
+
     def test_archive_requires_confirmation_and_blocks_duplicate_active_snapshot(self):
         needs_confirmation = self.client.post('/api/kb/activity-archives', json={
             'batch_name': self.batch_name,
@@ -193,6 +249,103 @@ class ActivityArchiveApiTests(unittest.TestCase):
         })
         self.assertEqual(duplicate.status_code, 409)
         self.assertEqual(duplicate.get_json()['conflict_ids'], ['ACT-001'])
+
+    def test_archive_failure_can_resume_after_related_rows_were_removed(self):
+        self.remote.fail_delete_table_once = 'knowledge_base_v1'
+        failed = self.client.post('/api/kb/activity-archives', json={
+            'batch_name': self.batch_name,
+            'ids': ['ACT-001'],
+            'expected_count': 1,
+            'confirm_archive': True,
+        })
+        self.assertEqual(failed.status_code, 502, failed.get_data(as_text=True))
+        batch_id = failed.get_json()['batch_id']
+        self.assertEqual(len(self.remote.tables['knowledge_base_v1']), 1)
+        self.assertEqual(self.remote.tables['kb_item_tags'], [])
+        self.assertEqual(self.remote.tables['kb_scores'], [])
+
+        retried = self.client.post(f'/api/kb/activity-archives/{batch_id}/retry-archive', json={})
+
+        self.assertEqual(retried.status_code, 200, retried.get_data(as_text=True))
+        self.assertEqual(self.remote.tables['knowledge_base_v1'], [])
+        archive_audits = [
+            row for row in self.remote.tables['knowledge_base_modifications']
+            if row.get('change_type') == 'delete'
+        ]
+        self.assertEqual(len(archive_audits), 1)
+        with server.app.app_context():
+            batch = server.db.session.get(server.ActivityArchiveBatch, batch_id)
+            self.assertEqual(batch.status, 'archived')
+
+    def test_archive_retry_rejects_concurrently_changed_content(self):
+        self.remote.fail_delete_table_once = 'knowledge_base_v1'
+        failed = self.client.post('/api/kb/activity-archives', json={
+            'batch_name': self.batch_name,
+            'ids': ['ACT-001'],
+            'expected_count': 1,
+            'confirm_archive': True,
+        })
+        self.assertEqual(failed.status_code, 502)
+        batch_id = failed.get_json()['batch_id']
+        self.remote.tables['knowledge_base_v1'][0]['answer'] = '并发修改后的答案'
+
+        retried = self.client.post(f'/api/kb/activity-archives/{batch_id}/retry-archive', json={})
+
+        self.assertEqual(retried.status_code, 502)
+        self.assertEqual(self.remote.tables['knowledge_base_v1'][0]['answer'], '并发修改后的答案')
+        with server.app.app_context():
+            batch = server.db.session.get(server.ActivityArchiveBatch, batch_id)
+            self.assertEqual(batch.status, 'archive_failed')
+            self.assertIn('ACT-001', batch.last_error)
+
+    def test_archive_retry_finishes_after_audit_write_failure(self):
+        write_audit = server._activity_archive_write_modifications
+        attempts = {'count': 0}
+
+        def fail_first_archive_audit(client, rows, actor, change_type, operation_id=''):
+            attempts['count'] += 1
+            if attempts['count'] == 1:
+                return '模拟审计写入失败'
+            return write_audit(client, rows, actor, change_type, operation_id)
+
+        with patch.object(server, '_activity_archive_write_modifications', side_effect=fail_first_archive_audit):
+            failed = self.client.post('/api/kb/activity-archives', json={
+                'batch_name': self.batch_name,
+                'ids': ['ACT-001'],
+                'expected_count': 1,
+                'confirm_archive': True,
+            })
+            self.assertEqual(failed.status_code, 502, failed.get_data(as_text=True))
+            batch_id = failed.get_json()['batch_id']
+            self.assertEqual(self.remote.tables['knowledge_base_v1'], [])
+
+            retried = self.client.post(f'/api/kb/activity-archives/{batch_id}/retry-archive', json={})
+
+        self.assertEqual(retried.status_code, 200, retried.get_data(as_text=True))
+        archive_audits = [
+            row for row in self.remote.tables['knowledge_base_modifications']
+            if row.get('change_type') == 'delete'
+        ]
+        self.assertEqual(len(archive_audits), 1)
+
+    def test_archive_transport_exception_keeps_batch_retryable(self):
+        self.remote.raise_delete_table_once = 'knowledge_base_v1'
+        failed = self.client.post('/api/kb/activity-archives', json={
+            'batch_name': self.batch_name,
+            'ids': ['ACT-001'],
+            'expected_count': 1,
+            'confirm_archive': True,
+        })
+
+        self.assertEqual(failed.status_code, 502, failed.get_data(as_text=True))
+        batch_id = failed.get_json()['batch_id']
+        with server.app.app_context():
+            batch = server.db.session.get(server.ActivityArchiveBatch, batch_id)
+            self.assertEqual(batch.status, 'archive_failed')
+
+        retried = self.client.post(f'/api/kb/activity-archives/{batch_id}/retry-archive', json={})
+
+        self.assertEqual(retried.status_code, 200, retried.get_data(as_text=True))
 
 
 class ArchiveDeletionApiTests(unittest.TestCase):

@@ -24,14 +24,28 @@ class MatrixCloneReviewApiTests(unittest.TestCase):
         server.init_db()
         cls._database_client_patcher = patch.object(server, "get_supabase_client", return_value=None)
         cls._database_client_patcher.start()
+        cls._matrix_mode_patcher = patch.object(server, "is_supabase_matrix_enabled", return_value=False)
+        cls._matrix_mode_patcher.start()
 
     @classmethod
     def tearDownClass(cls):
+        cls._matrix_mode_patcher.stop()
         cls._database_client_patcher.stop()
         with server.app.app_context():
             server.db.session.remove()
 
     def setUp(self):
+        catalog = patch.object(server, "parse_product_catalog", return_value={
+            "扫地机": ["P20", "P30 Pro", "G30S Ultra", "P30-CANDIDATE-SOURCE"],
+            "洗地机": ["A30 Pro Ultra", "A30 Pro Ultra 3.0"]})
+        catalog.start()
+        self.addCleanup(catalog.stop)
+        intents = patch.object(server, "parse_product_release_intents", return_value={})
+        intents.start()
+        self.addCleanup(intents.stop)
+        states = patch.object(server._NEW_PRODUCT_RELEASE_SERVICE.repository, "model_state_map", return_value={})
+        states.start()
+        self.addCleanup(states.stop)
         with server.app.app_context():
             server.Button.query.delete()
             server.MatrixSubmitOperation.query.delete()

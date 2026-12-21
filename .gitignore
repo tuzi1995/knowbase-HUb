@@ -102,3 +102,9 @@ qa_cache/
 *.sqlite-shm
 *.sqlite3-wal
 *.sqlite3-shm
+
+# ONE-KM-004 protected Windows descriptors and temporary journals
+**/toolhub-kmatrix*.json
+*.db-wal
+*.db-shm
+*.db-journal

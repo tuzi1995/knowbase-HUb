@@ -71,7 +71,6 @@ def revision_client(monkeypatch):
 @pytest.mark.parametrize('path,payload', [
     ('update', {'question': '新问题', 'answer': '新答案'}),
     ('update', {'question_wiki_id': 'KB-001', 'answer': '改过的答案'}),
-    ('update', {'question_wiki_id': 'KB-001', 'kb_tags': ['事务标签']}),
     ('batch-update', {'ids': ['KB-001', 'KB-002'], 'operations': [
         {'field': 'question_type', 'value': '售后'},
         {'field': 'kb_tags', 'mode': 'add', 'values': ['新标签']},
@@ -107,7 +106,7 @@ def test_completion_rolls_back_cleanup_when_preview_removal_fails(revision_clien
     assert (response.status_code, client.tables == original) == (500, True), response.get_json()
 
 
-def test_item_tag_endpoint_rolls_back_mapping_and_version_when_audit_fails(revision_client):
+def test_item_tag_endpoint_does_not_write_a_content_audit(revision_client):
     client, http = revision_client
     original = deepcopy(client.tables)
     client.failure_table = 'knowledge_base_modifications'
@@ -116,11 +115,13 @@ def test_item_tag_endpoint_rolls_back_mapping_and_version_when_audit_fails(revis
         'libraryType': 'current', 'question_wiki_id': 'KB-001', 'tagNames': ['事务标签'],
     })
 
-    assert response.status_code == 500
-    assert client.tables == original
+    assert response.status_code == 200
+    assert client.tables['knowledge_base_modifications'] == original['knowledge_base_modifications']
+    assert client.tables['knowledge_base_v1'] == original['knowledge_base_v1']
+    assert client.tables['kb_item_tags'] != original['kb_item_tags']
 
 
-def test_item_tag_endpoint_commits_mapping_version_and_audit_together(revision_client):
+def test_item_tag_endpoint_changes_only_tag_mapping(revision_client):
     client, http = revision_client
 
     response = http.put('/api/kb/item/tags', json={
@@ -129,12 +130,9 @@ def test_item_tag_endpoint_commits_mapping_version_and_audit_together(revision_c
 
     assert response.status_code == 200, response.get_json()
     row = next(item for item in client.tables['knowledge_base_v1'] if item['question_wiki_id'] == 'KB-001')
-    assert row['content_version'] == 2
-    assert row['review_status'] == 'modifying'
-    log = client.tables['knowledge_base_modifications'][0]
-    assert log['change_type'] == 'edit'
-    assert log['base_version'] == 1
-    assert log['committed_version'] == 2
+    assert row['content_version'] == 1
+    assert row['review_status'] == 'unadjusted'
+    assert client.tables['knowledge_base_modifications'] == []
 
 
 def test_retrying_delete_repairs_a_missing_delete_audit_row(revision_client):
@@ -246,3 +244,129 @@ def test_noop_edit_does_not_cancel_pending_deletion(revision_client):
     row = next(item for item in client.tables['knowledge_base_v1'] if item['question_wiki_id'] == 'KB-001')
     assert row['review_status'] == 'deleting'
     assert len(client.tables['knowledge_base_modifications']) == 1
+
+
+def test_compare_merge_commits_primary_edit_and_delete_mark_together(revision_client):
+    client, http = revision_client
+    response = http.post('/api/kb/compare/commit', json={
+        'question_wiki_id': 'KB-001',
+        'question': '合并后的问题',
+        'answer': '合并后的答案',
+        'expected_versions': {'KB-001': 1, 'KB-002': 1},
+        'delete_ids': ['KB-002'],
+        'operation_id': 'kb-compare-success',
+        'change_source': '知识对比',
+    })
+
+    assert response.status_code == 200, response.get_json()
+    primary = next(row for row in client.tables['knowledge_base_v1'] if row['question_wiki_id'] == 'KB-001')
+    secondary = next(row for row in client.tables['knowledge_base_v1'] if row['question_wiki_id'] == 'KB-002')
+    assert (primary['question'], primary['answer'], primary['content_version']) == ('合并后的问题', '合并后的答案', 2)
+    assert secondary['review_status'] == 'deleting'
+    assert [row['change_type'] for row in client.tables['knowledge_base_modifications']] == ['edit', 'delete']
+
+
+def test_compare_merge_rolls_back_primary_edit_when_delete_audit_fails(revision_client, monkeypatch):
+    client, http = revision_client
+    original = deepcopy(client.tables)
+    insert = client.insert
+    audit_writes = 0
+
+    def fail_second_audit_write(table, data, **kwargs):
+        nonlocal audit_writes
+        if table == 'knowledge_base_modifications':
+            audit_writes += 1
+            if audit_writes == 2:
+                return FakeResponse(500, text='simulated delete audit failure')
+        return insert(table, data, **kwargs)
+
+    monkeypatch.setattr(client, 'insert', fail_second_audit_write)
+
+    response = http.post('/api/kb/compare/commit', json={
+        'question_wiki_id': 'KB-001',
+        'answer': '合并后的答案',
+        'expected_versions': {'KB-001': 1, 'KB-002': 1},
+        'delete_ids': ['KB-002'],
+        'operation_id': 'kb-compare-failure',
+        'change_source': '知识对比',
+    })
+
+    assert response.status_code == 500, response.get_json()
+    assert audit_writes == 2
+    assert client.tables == original
+
+
+def test_compare_merge_rejects_stale_secondary_before_any_write(revision_client):
+    client, http = revision_client
+    original = deepcopy(client.tables)
+
+    response = http.post('/api/kb/compare/commit', json={
+        'question_wiki_id': 'KB-001',
+        'answer': '合并后的答案',
+        'expected_versions': {'KB-001': 1, 'KB-002': 9},
+        'delete_ids': ['KB-002'],
+        'operation_id': 'kb-compare-stale',
+        'change_source': '知识对比',
+    })
+
+    assert response.status_code == 409, response.get_json()
+    assert client.tables == original
+
+
+def test_compare_merge_rolls_back_edit_when_selected_tag_write_fails(revision_client, monkeypatch):
+    client, http = revision_client
+    original = deepcopy(client.tables)
+    monkeypatch.setattr(server, '_kb_batch_fetch_tags_by_id', lambda *_args, **_kwargs: {'KB-001': []})
+    monkeypatch.setattr(server, '_kb_batch_replace_tags', lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError('tag failure')))
+
+    response = http.post('/api/kb/compare/commit', json={
+        'question_wiki_id': 'KB-001',
+        'answer': '合并后的答案',
+        'kb_tags': ['新标签'],
+        'expected_versions': {'KB-001': 1},
+        'delete_ids': [],
+        'operation_id': 'kb-compare-tag-failure',
+        'change_source': '知识对比',
+    })
+
+    assert response.status_code == 500, response.get_json()
+    assert client.tables == original
+
+
+def test_duplicate_completion_accepts_only_receipt_from_bound_actual_save(revision_client):
+    client, http = revision_client
+    with server.app.app_context():
+        server.db.create_all()
+        task = server.KBDuplicateCheckTask(
+            task_id='test-duplicate-real-save', username='', library='knowledge_base_v1',
+            status='pending_action', stage='completed', question='Q', answer='A',
+            human_decision='update_existing', selected_source_ids_json='["KB-001"]',
+        )
+        server.db.session.merge(task)
+        server.db.session.commit()
+    try:
+        unrelated = http.post('/api/kb/update', json={
+            'question_wiki_id': 'KB-002', 'answer': 'unrelated', 'base_version': 1,
+            'duplicate_check_task_id': task.task_id,
+        })
+        assert unrelated.status_code == 409
+        saved = http.post('/api/kb/update', json={
+            'question_wiki_id': 'KB-001', 'answer': 'bound save', 'base_version': 1,
+            'operation_id': 'duplicate-bound-save', 'duplicate_check_task_id': task.task_id,
+        })
+        assert saved.status_code == 200, saved.get_json()
+        receipt = saved.get_json()['duplicate_check_save_receipt']
+        rejected = http.post('/api/kb/duplicate-check/complete-after-save', json={
+            'task_id': task.task_id, 'question_wiki_id': 'KB-002', 'save_receipt': receipt,
+        })
+        assert rejected.status_code == 409
+        completed = http.post('/api/kb/duplicate-check/complete-after-save', json={
+            'task_id': task.task_id, 'question_wiki_id': 'KB-001', 'save_receipt': receipt,
+        })
+        assert completed.status_code == 200, completed.get_json()
+        with server.app.app_context():
+            assert server.db.session.get(server.KBDuplicateCheckTask, task.task_id).status == 'done'
+    finally:
+        with server.app.app_context():
+            server.KBDuplicateCheckTask.query.filter_by(task_id=task.task_id).delete()
+            server.db.session.commit()

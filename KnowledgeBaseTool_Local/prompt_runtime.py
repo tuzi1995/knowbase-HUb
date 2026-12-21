@@ -27,8 +27,8 @@ TOKEN_ENV = "KNOWBASE_HUB_TOOLHUB_TOKEN"
 TIMEOUT_SECONDS = float(os.environ.get("KNOWBASE_HUB_PROMPT_TIMEOUT_SECONDS") or 5)
 ROOT = Path(__file__).resolve().parent
 TOOLHUB_ROOT = ROOT.parents[1] / "toolhub"
-DB_PATH = Path(os.environ.get("KNOWBASE_HUB_PROMPT_CENTER_DB_PATH") or TOOLHUB_ROOT / ".cache" / "prompt_version_center.db")
-CACHE_DIR = ROOT / ".prompt_runtime_cache"
+DB_PATH = Path(os.environ.get('KMATRIX_PROMPT_CENTER_DB_PATH') or os.environ.get("KNOWBASE_HUB_PROMPT_CENTER_DB_PATH") or TOOLHUB_ROOT / ".cache" / "prompt_version_center.db")
+CACHE_DIR = Path(os.environ.get('KMATRIX_PROMPT_CACHE_DIR') or ROOT / '.prompt_runtime_cache')
 
 
 class PromptRuntimeError(RuntimeError):
@@ -85,7 +85,7 @@ def _write_cache(prompt_id: str, prompt: dict[str, Any]) -> None:
 def _read_local_published(prompt_id: str) -> dict[str, Any]:
     """Read the local production pointer; never fall back to latest_version_id."""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH.resolve().as_uri() + '?mode=ro', uri=True)
         row = conn.execute(
             """SELECT p.release_id, p.version_id, v.prompt_hash, v.content_json,
                       v.source_version, v.observed_at

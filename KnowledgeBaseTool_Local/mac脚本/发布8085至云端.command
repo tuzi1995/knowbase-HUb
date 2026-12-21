@@ -243,7 +243,7 @@ runtime_items=()
 for path in \
   server.py scoring_logic.py llm_score_evaluator.py matrix_submit_validation.py \
   parameter_check.py knowledge_graph.py kb_v1_sync.py requirements.txt \
-  clone_difference_rules.py prompt_runtime.py runtime_safety.py \
+  clone_difference_rules.py prompt_runtime.py runtime_safety.py production_runtime.py \
   new_product_release.py product_categories.py business_config.py \
   comparison_matrix.py comparison_matrix_migration.py \
   product_catalog.json model_mappings.json link_viewer prompt Scripts/migrate_parameter_check_postgres.py Scripts/primary_db_sync.py Scripts/retire_kb_v1_t1.py; do

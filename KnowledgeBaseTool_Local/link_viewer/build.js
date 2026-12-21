@@ -29,6 +29,7 @@ const STATIC_RUNTIME_FILES = [
   'platform_intro.css',
   'loading-manager.js',
   'login_bootstrap.js',
+  'clone-review-polish.css',
   'comparison_matrix.js'
 ];
 
@@ -155,7 +156,7 @@ for (const file of STATIC_RUNTIME_FILES) {
   const source = join(SRC_DIR, file);
   // Optional feature bundles are copied when present; legacy build fixtures
   // without the comparison workflow remain valid.
-  if (!existsSync(source) && file === 'comparison_matrix.js') continue;
+  if (!existsSync(source) && ['comparison_matrix.js', 'clone-review-polish.css'].includes(file)) continue;
   if (!existsSync(source)) throw new Error(`缺少前端运行时依赖: ${file}`);
   copyFileSync(source, join(DIST_DIR, file));
   console.log(`  ✅ ${file}`);

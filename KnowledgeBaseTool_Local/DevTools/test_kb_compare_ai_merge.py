@@ -70,6 +70,8 @@ class TestKBCompareAIMerge(unittest.TestCase):
         self.assertEqual(data['similar_questions'], ['每天到点自动打扫要在哪里开启？'])
         self.assertEqual(len(data['coverage_checks']), 2)
         self.assertEqual(data['source_ids'], ['ICWIKI001', 'ICWIKI002'])
+        self.assertEqual(call_llm.call_args.kwargs['timeout'], 360)
+        self.assertEqual(call_llm.call_args.kwargs['max_retries'], 1)
         system_prompt = call_llm.call_args.args[1]
         self.assertIn('用于语义召回', system_prompt)
         self.assertIn('与 question 明显不同', system_prompt)

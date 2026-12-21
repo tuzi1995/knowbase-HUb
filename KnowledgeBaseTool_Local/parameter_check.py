@@ -402,8 +402,18 @@ def build_model_mapping_candidates(
 
 
 def _config_path(value: str | None = None) -> Path:
+    from production_runtime import production_enabled
+    if production_enabled():
+        configured = Path(os.environ['KMATRIX_CONFIG_DIR']) / 'supabase_config_local.json'
+        if value and Path(value).resolve() != configured.resolve():
+            raise RuntimeError('Production parameter checks require the confirmed configuration')
+        return configured
     if value:
         return Path(value)
+    if os.environ.get('KMATRIX_CONFIG_DIR'):
+        base = Path(os.environ.get('KMATRIX_BASE_DIR') or Path(__file__).resolve().parent)
+        directory = Path(os.environ['KMATRIX_CONFIG_DIR']).expanduser()
+        return (directory if directory.is_absolute() else base / directory) / 'supabase_config_local.json'
     base_dir = Path(__file__).resolve().parent
     external_path = base_dir.parent / "⚙️ 配置文件" / "supabase_config_local.json"
     local_path = base_dir / "supabase_config_local.json"
@@ -418,19 +428,26 @@ def _load_local_database_config(config_path: str | None = None) -> dict[str, Any
     required = ("host", "port", "database", "user", "password")
     if any(not local_db.get(name) for name in required):
         raise RuntimeError("8085 本地主库配置不完整。")
-    return local_db
+    from production_runtime import validate_local_database
+    return validate_local_database(local_db)
 
 
 def connect_main_database(config_path: str | None = None):
     config = _load_local_database_config(config_path)
-    connection = psycopg2.connect(
-        host=config["host"],
-        port=config["port"],
-        dbname=config["database"],
-        user=config["user"],
-        password=config["password"],
-        connect_timeout=5,
-    )
+    try:
+        connection = psycopg2.connect(
+            host=config["host"],
+            port=config["port"],
+            dbname=config["database"],
+            user=config["user"],
+            password=config["password"],
+            connect_timeout=5,
+        )
+    except Exception:
+        from production_runtime import production_enabled
+        if production_enabled():
+            raise RuntimeError('Production parameter-check PostgreSQL connection failed') from None
+        raise
     if is_test_process() and not env_flag('KMATRIX_ALLOW_LIVE_WRITE_TESTS'):
         connection.set_session(readonly=True)
     return connection

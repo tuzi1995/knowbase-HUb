@@ -116,3 +116,65 @@ def test_requires_login(api, monkeypatch):
     monkeypatch.setitem(server.app.config, 'LOGIN_DISABLED', False)
     for method in ('get', 'put', 'delete'):
         assert getattr(http, method)('/api/links/tags/manage', json=payload()).status_code == 401
+
+
+class LinkLifecycleClient:
+    def __init__(self):
+        self.knowledge = [{
+            'question_wiki_id': 'KB-LINK-1',
+            'image_urls': ['https://example.test/manual.png'],
+            'video_urls': [],
+            'file_urls': [],
+            'link_url': '',
+            'link_type': '',
+        }]
+        self.links = [{
+            'id': 'preview-1',
+            'url': 'https://example.test/manual.png',
+            'kb_id': 'KB-LINK-1',
+            'type': 'image',
+            'tags': ['来源:图片链接'],
+            'created_at': '2026-12-09T00:00:00Z',
+        }]
+
+    def select_all(self, table, **_kwargs):
+        if table == 'knowledge_base_v1':
+            return [dict(row) for row in self.knowledge]
+        assert table == 'link_previews'
+        return [dict(row) for row in self.links]
+
+    def delete(self, table, filters):
+        assert table == 'link_previews'
+        link_id = filters['id']
+        self.links = [row for row in self.links if row['id'] != link_id]
+        return type('Response', (), {'status_code': 200, 'text': ''})()
+
+    def upsert(self, table, rows, on_conflict=None):
+        assert table == 'link_previews'
+        for row in rows:
+            existing = next((item for item in self.links if item['id'] == row['id']), None)
+            if existing:
+                existing.update(row)
+            else:
+                self.links.append(dict(row))
+        return type('Response', (), {'status_code': 200, 'text': ''})()
+
+
+def test_deleting_link_preview_preserves_kb_url_and_sync_recreates_preview(monkeypatch):
+    database = LinkLifecycleClient()
+    monkeypatch.setattr(server, 'get_supabase_client', lambda: database)
+    monkeypatch.setitem(server.app.config, 'LOGIN_DISABLED', True)
+    http = server.app.test_client()
+
+    deleted = http.delete('/api/links/preview-1')
+
+    assert deleted.status_code == 200
+    assert database.links == []
+    assert database.knowledge[0]['image_urls'] == ['https://example.test/manual.png']
+
+    synced = http.post('/api/links/sync_kb')
+
+    assert synced.status_code == 200, synced.get_json()
+    assert len(database.links) == 1
+    assert database.links[0]['url'] == 'https://example.test/manual.png'
+    assert database.links[0]['kb_id'] == 'KB-LINK-1'

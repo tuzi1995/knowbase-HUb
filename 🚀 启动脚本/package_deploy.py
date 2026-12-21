@@ -18,6 +18,7 @@ RUNTIME_FILES = (
     "clone_difference_rules.py",
     "prompt_runtime.py",
     "runtime_safety.py",
+    "production_runtime.py",
     "new_product_release.py",
     "product_categories.py",
     "business_config.py",
@@ -30,7 +31,7 @@ FRONTEND_FILES = (
     "design-system.css", "scroll-performance.css", "loading-states.css",
     "loading-manager.js", "login_bootstrap.js",
     "platform_intro.html", "platform_intro.css",
-    "comparison_matrix.js",
+    "comparison_matrix.js", "clone-review-polish.css",
 )
 
 RELEASE_SCRIPT_FILES = (

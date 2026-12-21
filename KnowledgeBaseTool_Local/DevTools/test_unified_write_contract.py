@@ -427,12 +427,13 @@ def test_smart_export_blocks_deleted_row_without_complete_snapshot(monkeypatch):
     assert response.get_json()['repair_required'] is True
 
 
-def test_smart_export_uses_create_snapshot_when_current_row_is_missing(monkeypatch):
+def test_smart_export_blocks_create_snapshot_when_current_row_is_missing(monkeypatch):
     creation = {
         'id': 1,
         'kb_id': 'ICWIKI202609220001',
         'question_wiki_id': 'ICWIKI202609220001',
         'change_type': 'create',
+        'source_module': '知识库管理',
         'modification_time': '2026-09-22T10:00:00+08:00',
         'change_meta': json.dumps({
             'after': {
@@ -446,15 +447,12 @@ def test_smart_export_uses_create_snapshot_when_current_row_is_missing(monkeypat
         }, ensure_ascii=False),
     }
 
-    response = _call_smart_export(monkeypatch, [creation], [])
-    response.direct_passthrough = False
-    frame = pd.read_excel(io.BytesIO(response.get_data()))
+    response, status = _call_smart_export(monkeypatch, [creation], [])
 
-    row = frame.loc[frame['问题编号'] == 'ICWIKI202609220001'].iloc[0]
-    assert row['操作'] == '增加'
-    assert row['问题'] == '如何开启自动清洁？'
-    assert row['答案'] == '在 App 中打开自动清洁开关。'
-    assert row['机型'] == 'G20,G20S'
+    assert status == 409
+    payload = response.get_json()
+    assert payload['question_wiki_ids'] == ['ICWIKI202609220001']
+    assert 'V1 当前没有可用内容' in payload['issues'][0]['reason']
 
 
 def test_smart_export_paginates_tied_timestamps_without_losing_rows(monkeypatch):
@@ -464,11 +462,13 @@ def test_smart_export_paginates_tied_timestamps_without_losing_rows(monkeypatch)
             'kb_id': f'KB-{index:04d}',
             'question_wiki_id': f'KB-{index:04d}',
             'change_type': 'edit',
+            'change_meta': json.dumps({'changed_fields': ['answer']}),
             'modification_time': '2026-09-17T09:26:06+08:00',
         }
         for index in range(1003)
     ]
     modifications[0]['change_type'] = 'create'
+    modifications[0]['source_module'] = '知识库管理'
     modifications[0]['modification_time'] = '2026-09-17T10:00:00+08:00'
     modifications.append({
         'id': 1004,

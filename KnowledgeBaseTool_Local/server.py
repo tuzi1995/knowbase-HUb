@@ -1,4 +1,8 @@
 import os
+from production_runtime import (production_enabled, validate_production_environment,
+                                require_existing_sqlite, read_local_database,
+                                validate_local_database, verify_postgres_target)
+validate_production_environment(os.path.dirname(os.path.abspath(__file__)))
 import json
 import re
 import hmac
@@ -41,6 +45,7 @@ from flask_login import LoginManager, UserMixin, login_user, login_required, log
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from scoring_logic import LLMScorer, calculate_product_overlap, load_scoring_config, save_scoring_config, load_ai_config, save_ai_config, normalize_chat_completions_url
 from prompt_runtime import (
     PromptRuntimeError,
@@ -195,7 +200,7 @@ def _is_temporary_path(path):
 
 def _resolve_sqlite_database_path():
     configured = str(os.environ.get('KMATRIX_SQLITE_PATH') or '').strip()
-    if not _is_test_process():
+    if production_enabled() or not _is_test_process():
         return _resolve_runtime_path(
             'KMATRIX_SQLITE_PATH', os.path.join(_INSTANCE_DIR, 'data.db'), relative_to=_INSTANCE_DIR,
         )
@@ -290,6 +295,15 @@ def _resolve_secret_key():
     the same value.  The file is intentionally kept under ``instance`` and
     created with owner-only permissions.
     """
+    if production_enabled():
+        try:
+            with open(os.environ['KMATRIX_SECRET_KEY_FILE'], encoding='utf-8') as handle:
+                value = handle.read().strip()
+            if len(value) >= 32:
+                return value
+        except OSError:
+            pass
+        raise RuntimeError('Production session key is unavailable. Refusing to generate a replacement')
     configured = str(os.environ.get('KMATRIX_SECRET_KEY') or '').strip()
     if configured:
         return configured
@@ -575,6 +589,9 @@ def _atomic_update_kb_current(client, wiki_id, update_data, base_version=None):
 os.makedirs(os.path.dirname(_DB_PATH), exist_ok=True)  # Ensure SQLite folder exists
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + _DB_PATH.replace('\\', '/')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+if production_enabled():
+    from pathlib import Path
+    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + Path(_DB_PATH).as_uri() + '?mode=rw&uri=true'
 
 def _resolve_product_manual_path():
     env_path = os.environ.get('KMATRIX_PRODUCT_MANUAL_PATH', '').strip()
@@ -658,6 +675,12 @@ class KBScore(db.Model):
     remarks = db.Column(db.Text)
     score_data = db.Column(db.Text) # JSON string
     updated_at = db.Column(db.String(50))
+
+class ScoringJobLock(db.Model):
+    __tablename__ = 'scoring_job_lock'
+    kb_id = db.Column(db.String(100), primary_key=True)
+    username = db.Column(db.String(80), nullable=False)
+    started_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 class KBRecall(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -1530,6 +1553,19 @@ def _ensure_password_hash_runtime():
 
 
 def init_db():
+    if production_enabled():
+        require_existing_sqlite(_DB_PATH)
+        from sqlalchemy import inspect
+        with app.app_context():
+            inspector = inspect(db.engine)
+            existing = set(inspector.get_table_names())
+            for table in db.metadata.sorted_tables:
+                if table.name not in existing or not set(table.columns.keys()).issubset(
+                        {column['name'] for column in inspector.get_columns(table.name)}):
+                    raise RuntimeError('Production SQLite schema needs a separately reviewed migration. No automatic migration was performed')
+            _ensure_password_hash_runtime()
+        verify_postgres_target(read_local_database(_get_config_path(CONFIG_FILE)))
+        return
     with app.app_context():
         db.create_all()
         comparison_matrix_migration.upgrade(db, COMPARISON_MODELS)
@@ -2266,6 +2302,9 @@ def api_release_batch_sync_status(batch_id):
 @login_required
 def api_new_product_release_kb_change(kb_id):
     payload = request.get_json(silent=True) or {}
+    context_error = _kd_validate_save_context(payload, kb_id, bool(payload.get('is_create')))
+    if context_error is not None:
+        return context_error
     payload['actor'] = current_user.username
     result = _NEW_PRODUCT_RELEASE_SERVICE.save_change(kb_id, payload)
     return (jsonify(result), result.get('status_code', 409)) if not result.get('ok') else jsonify(result)
@@ -3118,6 +3157,8 @@ BASE_DIR = _BASE_DIR
 def _get_config_path(filename):
     if filename in BUSINESS_FILES and str(os.environ.get('KMATRIX_BUSINESS_CONFIG_DIR') or '').strip():
         return resolve_business_config_path(filename, BASE_DIR, _CONFIG_DIR)
+    if production_enabled():
+        return os.path.join(_CONFIG_DIR, filename)
     explicit_config_dir = str(os.environ.get('KMATRIX_CONFIG_DIR') or '').strip()
     ext_path = os.path.join(_CONFIG_DIR, filename)
     if os.path.exists(ext_path):
@@ -3646,7 +3687,25 @@ def _build_product_catalog_impact(new_catalog):
     if orphan_models:
         orphan_row_count = ProductMatrix.query.filter(ProductMatrix.product_name.in_(orphan_models)).count()
 
+    affected_kb_count = 0
+    if removed_models:
+        client = get_supabase_client()
+        if not client:
+            raise RuntimeError('主库不可用，无法预览受影响知识数量')
+        try:
+            rows = client.select_all('knowledge_base_v1', filters={'kb_scope': 'eq.formal'},
+                                     columns='question_wiki_id,product_name',
+                                     order_by='question_wiki_id', use_formal=False) or []
+            removed_set = set(removed_models)
+            affected_kb_count = len({str(row.get('question_wiki_id')) for row in rows
+                                     if removed_set.intersection(_split_text_list_value(row.get('product_name') or ''))})
+        finally:
+            close = getattr(client, 'close', None)
+            if callable(close):
+                close()
+
     payload = {
+        'affected_kb_count': affected_kb_count,
         'removed_models': removed_models,
         'removed_model_count': len(removed_models),
         'matrix_column_count': matrix_column_count,
@@ -3691,6 +3750,94 @@ def _sync_product_catalog_to_matrix(new_catalog):
     if to_remove_data:
         db.session.query(ProductMatrix).filter(ProductMatrix.product_name.in_(list(to_remove_data))).delete(synchronize_session=False)
 
+
+def _sync_removed_catalog_models_to_kb(client, removed_models, operation_id, item_results=None):
+    """Remove model references with a revision and audit transaction per requested item."""
+    if not removed_models:
+        return []
+    columns = (
+        'question_wiki_id,question,answer,question_type,answer_type,if_bm25,'
+        'similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,'
+        'link_type,link_url,product_category_name,product_name,update_time,'
+        'content_version,review_status'
+    )
+    rows = client.select_all(
+        'knowledge_base_v1', filters={'kb_scope': 'eq.formal'}, columns=columns, order_by='question_wiki_id',
+        page_size=1000, use_formal=False,
+    ) or []
+    removed = set(removed_models)
+    affected = []
+    modifier = current_user.username if current_user.is_authenticated else 'system'
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        wiki_id = str(row.get('question_wiki_id') or '').strip()
+        current_models = _split_product_names(row.get('product_name'))
+        next_models = [model for model in current_models if model not in removed]
+        if not wiki_id or len(next_models) == len(current_models):
+            continue
+        try:
+            base_version = int(row.get('content_version') or 1)
+        except (TypeError, ValueError):
+            base_version = 1
+        next_product_name = ', '.join(next_models)
+        after_row = dict(row)
+        after_row.update({
+            'product_name': next_product_name,
+            'content_version': base_version + 1,
+            'update_time': _now_iso_with_tz(),
+            'review_status': 'creating' if row.get('review_status') == 'creating' else 'modifying',
+        })
+        before_snapshot = _snapshot_mod_fields(row)
+        after_snapshot = _snapshot_mod_fields(after_row)
+        changed_fields = _compute_mod_changed_fields(before_snapshot, after_snapshot)
+        try:
+            if item_results is not None:
+                client.begin_kb_revision_transaction()
+            response = _require_kb_write_response(client.update(
+                'knowledge_base_v1', {
+                    'product_name': next_product_name,
+                    'content_version': base_version + 1,
+                    'update_time': after_row['update_time'],
+                    'review_status': after_row['review_status'],
+                }, {
+                    'question_wiki_id': f'eq.{wiki_id}',
+                    'content_version': f'eq.{base_version}',
+                }, returning=True,
+            ), f'移除知识 {wiki_id} 的已删除型号')
+            if len(response.json() or []) != 1:
+                raise RuntimeError(f'知识 {wiki_id} 已被其他操作修改，请重新保存型号库')
+            record = _build_kb_modification_record(
+                '型号库删除型号', modifier, 'edit', wiki_id,
+                before_snapshot, after_snapshot, changed_fields, base_row=after_row,
+            )
+            record.update({
+                'operation_id': operation_id,
+                'base_version': base_version,
+                'committed_version': base_version + 1,
+            })
+            if item_results is not None:
+                _require_kb_write_response(client.delete('product_matrix', {
+                    'question_wiki_id': f'eq.{wiki_id}', 'product_name': _postgrest_in_str(sorted(removed)),
+                }), f'清理知识 {wiki_id} 的矩阵关联')
+                _write_kb_revision_logs(client, [record])
+                client.commit_deferred_transaction()
+            affected.append({'question_wiki_id': wiki_id, 'before': row, 'record': record})
+            if item_results is not None:
+                item_results.append({'question_wiki_id': wiki_id, 'success': True,
+                                     'phase': 'kb_model_removal', 'message': '适用机型和修改记录已保存'})
+        except Exception as exc:
+            if item_results is None:
+                raise
+            client.rollback_deferred_transaction()
+            item_results.append({'question_wiki_id': wiki_id, 'success': False,
+                                 'phase': 'kb_model_removal', 'message': str(exc),
+                                 'retained_models': sorted(removed.intersection(current_models))})
+    if affected and item_results is None:
+        _write_kb_revision_logs(client, [item['record'] for item in affected])
+    return affected
+
+
 @app.route('/api/kb/product_catalog', methods=['GET', 'POST'])
 @login_required
 def handle_product_catalog():
@@ -3713,7 +3860,10 @@ def handle_product_catalog():
         return jsonify({'success': False, 'message': 'Invalid catalog format'}), 400
     new_catalog = _without_hidden_models_in_catalog(new_catalog)
 
-    impact = _build_product_catalog_impact(new_catalog)
+    try:
+        impact = _build_product_catalog_impact(new_catalog)
+    except Exception as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 503
     if impact.get('requires_confirmation') and not confirm_cleanup:
         return jsonify({
             'success': False,
@@ -3725,6 +3875,11 @@ def handle_product_catalog():
     old_catalog = parse_product_catalog()
     old_intents = parse_product_release_intents()
     old_models = _flatten_catalog_models(old_catalog)
+    removed_models = sorted(old_models - _flatten_catalog_models(new_catalog))
+    client = None
+    affected_kbs = []
+    item_results = []
+    operation_id = f'catalog-delete-{uuid.uuid4()}'
     requested_statuses = {}
     if isinstance(release_statuses, dict):
         requested_statuses.update({str(k).strip(): str(v).strip().lower() for k, v in release_statuses.items()})
@@ -3746,6 +3901,22 @@ def handle_product_catalog():
             'models': forbidden,
         }), 409
     try:
+        if removed_models:
+            client = get_supabase_client()
+            if (error := _kb_revision_client_error(client)) is not None:
+                return error
+            affected_kbs = _sync_removed_catalog_models_to_kb(client, removed_models, operation_id, item_results)
+            retained_models = {model for item in item_results if not item['success']
+                               for model in item.get('retained_models', [])}
+            for category, models in old_catalog.items():
+                retained = [model for model in models if model in retained_models]
+                if retained:
+                    new_catalog.setdefault(category, []).extend(retained)
+            failed_ids = [item['question_wiki_id'] for item in item_results if not item['success']]
+            cleanup_query = ProductMatrix.query.filter(ProductMatrix.product_name.in_(removed_models))
+            if failed_ids:
+                cleanup_query = cleanup_query.filter(~ProductMatrix.question_wiki_id.in_(failed_ids))
+            cleanup_query.delete(synchronize_session=False)
         save_product_catalog(new_catalog)
         # Existing models retain their state. Newly created models may start in
         # either supported state; later transitions still require the release flow.
@@ -3765,6 +3936,7 @@ def handle_product_catalog():
             )
         save_product_release_intents(intents)
         _sync_product_catalog_to_matrix(new_catalog)
+        db.session.flush()
         db.session.commit()
         
         # Normalize model mappings against new catalog (drops deleted/invalid models)
@@ -3774,16 +3946,48 @@ def handle_product_catalog():
             print(f"Error normalizing model mappings after catalog update: {_e}")
     except Exception as e:
         db.session.rollback()
+        remote_restored = True
+        restore_error = ''
+        if client and getattr(client, '_defer_commit', False):
+            try:
+                client.rollback_deferred_transaction()
+            except Exception as rollback_exc:
+                remote_restored = False
+                restore_error = str(rollback_exc)
+        elif affected_kbs:
+            remote_restored = False
+            restore_error = '已成功的知识修改已保留，请用本次逐项结果重试目录清理'
         try:
             save_product_catalog(old_catalog)
             save_product_release_intents(old_intents)
-        except Exception:
-            pass
+        except Exception as file_restore_exc:
+            remote_restored = False
+            restore_error += '；目录文件恢复失败: ' + str(file_restore_exc)
         print(f"Error syncing catalog to matrix: {e}")
         traceback.print_exc()
-        return jsonify({'success': False, 'message': f'型号库保存失败: {str(e)}'}), 500
+        detail = f'型号库保存失败: {str(e)}'
+        if not remote_restored:
+            detail += f'；知识库补偿恢复失败: {restore_error}'
+        retryable = bool(affected_kbs) and not remote_restored
+        if retryable:
+            detail += '；请按本次目录请求内容重试，已成功移除的知识不会重复写入修改记录，失败项会再次处理。'
+        return jsonify({
+            'success': False,
+            'message': detail,
+            'remote_restored': remote_restored,
+            'retryable': retryable,
+            'operation_id': operation_id,
+            'item_results': item_results,
+        }), 500
+    finally:
+        if client:
+            close = getattr(client, 'close', None)
+            if callable(close):
+                close()
         
-    return jsonify({'success': True, 'impact': impact})
+    return jsonify({'success': True, 'impact': impact, 'updated_kb_count': len(affected_kbs),
+                    'partial_success': any(not item['success'] for item in item_results),
+                    'catalog': new_catalog, 'item_results': item_results, 'operation_id': operation_id})
 
 
 @app.route('/api/kb/product_catalog/release_intents', methods=['GET', 'POST'])
@@ -3818,7 +4022,10 @@ def preview_product_catalog_update():
     if not isinstance(new_catalog, dict):
         return jsonify({'success': False, 'message': 'Invalid catalog format'}), 400
     new_catalog = _without_hidden_models_in_catalog(new_catalog)
-    return jsonify({'success': True, 'impact': _build_product_catalog_impact(new_catalog)})
+    try:
+        return jsonify({'success': True, 'impact': _build_product_catalog_impact(new_catalog)})
+    except Exception as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 503
 
 @app.route('/api/kb/product_catalog/export', methods=['GET'])
 @login_required
@@ -3843,6 +4050,37 @@ def export_product_catalog_xlsx():
         download_name=canonical_download_name('product_catalog'),
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     )
+
+
+@app.route('/api/kb/product_catalog/export_models', methods=['GET'])
+@login_required
+def export_product_catalog_models_xlsx():
+    """导出型号清单，每个型号一行。"""
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = '型号清单'
+    sheet.append(('型号', '分类'))
+    for category, models in parse_product_catalog().items():
+        if not isinstance(models, list):
+            continue
+        for model in models:
+            model_name = str(model or '').strip()
+            if not model_name:
+                continue
+            sheet.append((model_name, category))
+            for cell in sheet[sheet.max_row]:
+                cell.data_type = 's'
+
+    output = io.BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return send_file(
+        output,
+        as_attachment=True,
+        download_name=canonical_download_name('product_catalog_models'),
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
+
 
 @app.route('/api/model_mappings', methods=['GET', 'POST'])
 @login_required
@@ -3984,64 +4222,40 @@ def export_model_mappings_excel():
 @app.route('/api/scoring/sample', methods=['POST'])
 @login_required
 def sample_scoring_data():
-    """
-    Randomly sample N items for scoring.
-    Prioritize unscored/outdated items.
-    """
-    data = request.json
-    count = data.get('count', 10)
-    
+    payload = request.get_json(silent=True) or {}
+    try:
+        count = int(payload.get('count', 10))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': '抽样数量必须是正整数'}), 400
+    if count < 1:
+        return jsonify({'success': False, 'message': '抽样数量必须是正整数'}), 400
+
     client = get_supabase_client()
-    
-    # 1. Fetch all scores to identify status
-    scores_resp = client.select_all('kb_scores')
-    scores_map = {item['kb_id']: item for item in scores_resp}
-    
-    # 2. Fetch all KB IDs
-    # Lightweight fetch
-    kb_resp = _formal_select_all(client, 'knowledge_base_v1', columns='question_wiki_id', order_by='question_wiki_id')
-    all_kb_ids = [item['question_wiki_id'] for item in kb_resp]
-    
-    # 3. Categorize
-    unscored_ids = []
-    scored_ids = []
-    
-    print(f"DEBUG: sample_scoring_data: fetched {len(all_kb_ids)} KB items, {len(scores_map)} scores")
-    
-    for kbid in all_kb_ids:
-        s_item = scores_map.get(kbid)
-        if not s_item or s_item.get('status') in ['unscored', 'outdated']:
-            unscored_ids.append(kbid)
-        else:
-            scored_ids.append(kbid)
-            
-    print(f"DEBUG: sample_scoring_data: {len(unscored_ids)} unscored, {len(scored_ids)} scored")
-            
-    # 4. Sample
+    if not client:
+        return jsonify({'success': False, 'message': '主库不可用，无法抽样'}), 503
+
+    requested_ids = payload.get('ids')
+    if not isinstance(requested_ids, list):
+        return jsonify({'success': False, 'message': '抽样必须提供当前筛选结果中的知识编号'}), 400
+    candidate_ids = list(dict.fromkeys(str(value).strip() for value in requested_ids if str(value or '').strip()))
+    if not candidate_ids:
+        return jsonify({'ids': [], 'eligible_count': 0})
+
+    scores = client.select_all(
+        'kb_scores', filters={'kb_id': _postgrest_in_str(candidate_ids)},
+        columns='kb_id,status', page_size=1000,
+    ) or []
+    status_by_id = {
+        str(row.get('kb_id') or '').strip(): str(row.get('status') or 'unscored').strip().lower()
+        for row in scores if isinstance(row, dict)
+    }
+    eligible_ids = [
+        wiki_id for wiki_id in candidate_ids
+        if status_by_id.get(wiki_id, 'unscored') in {'unscored', 'outdated', 'scored'}
+    ]
     import random
-    result_ids = []
-    
-    # Prioritize unscored
-    if len(unscored_ids) >= count:
-        result_ids = random.sample(unscored_ids, count)
-    else:
-        result_ids = unscored_ids[:] # Take all unscored
-        remaining = count - len(result_ids)
-        if remaining > 0 and scored_ids:
-            if len(scored_ids) >= remaining:
-                result_ids.extend(random.sample(scored_ids, remaining))
-            else:
-                result_ids.extend(scored_ids)
-                
-    return jsonify({
-        'ids': result_ids, 
-        'debug': {
-            'total_kb': len(all_kb_ids),
-            'total_scores': len(scores_map),
-            'unscored_count': len(unscored_ids),
-            'scored_count': len(scored_ids)
-        }
-    })
+    result_ids = random.sample(eligible_ids, min(count, len(eligible_ids)))
+    return jsonify({'ids': result_ids, 'eligible_count': len(eligible_ids)})
 
 
 def _resolve_proxy_target(raw_url):
@@ -4414,6 +4628,11 @@ def get_scoring_data():
                 result.append(item)
 
             
+        active_lock_ids = _scoring_active_lock_ids()
+        for item in result:
+            if str(item.get('kb_id') or '').strip() in active_lock_ids:
+                item['status'] = 'scoring'
+
         return jsonify({
             'success': True,
             'data': result,
@@ -4426,6 +4645,51 @@ def get_scoring_data():
         print(f"Get Data Error: {e}")
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(e)}), 500
+
+
+def _scoring_active_lock_ids():
+    ScoringJobLock.__table__.create(db.engine, checkfirst=True)
+    cutoff = datetime.utcnow() - timedelta(hours=3)
+    ScoringJobLock.query.filter(ScoringJobLock.started_at < cutoff).delete(synchronize_session=False)
+    db.session.commit()
+    return {
+        str(row.kb_id).strip()
+        for row in ScoringJobLock.query.with_entities(ScoringJobLock.kb_id).all()
+        if row.kb_id
+    }
+
+
+def _scoring_claim_ids(ids):
+    normalized_ids = list(dict.fromkeys(str(value).strip() for value in ids if str(value or '').strip()))
+    if not normalized_ids:
+        return []
+    _scoring_active_lock_ids()
+    active = {
+        str(row.kb_id).strip()
+        for row in ScoringJobLock.query.filter(ScoringJobLock.kb_id.in_(normalized_ids)).all()
+    }
+    if active:
+        return sorted(active)
+    username = str(getattr(current_user, 'username', '') or 'anonymous')
+    for kb_id in normalized_ids:
+        db.session.add(ScoringJobLock(kb_id=kb_id, username=username))
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        active = {
+            str(row.kb_id).strip()
+            for row in ScoringJobLock.query.filter(ScoringJobLock.kb_id.in_(normalized_ids)).all()
+        }
+        return sorted(active or set(normalized_ids))
+    return []
+
+
+def _scoring_release_ids(ids):
+    normalized_ids = list(dict.fromkeys(str(value).strip() for value in ids if str(value or '').strip()))
+    if normalized_ids:
+        ScoringJobLock.query.filter(ScoringJobLock.kb_id.in_(normalized_ids)).delete(synchronize_session=False)
+        db.session.commit()
 
 
 
@@ -4523,8 +4787,6 @@ def _run_scoring_sync():
         kb_resp = client.select_all(
             'knowledge_base_v1', order_by='question_wiki_id', use_formal=False,
         )
-        if not kb_resp:
-            return {'success': True, 'message': 'No KB items to sync', 'count': 0, 'added': 0, 'updated': 0, 'deleted': 0}
 
         score_has_product = _supabase_has_column(client, 'kb_scores', 'product_name')
         scores_resp = client.select_all('kb_scores')
@@ -4590,11 +4852,11 @@ def _run_scoring_sync():
             for i in range(0, len(to_delete_ids), 100):
                 batch_ids = to_delete_ids[i:i+100]
                 try:
-                    client.delete_in('kb_scores', 'id', batch_ids)
+                    _require_kb_write_response(client.delete_in('kb_scores', 'id', batch_ids), '评分孤立记录清理失败')
                 except Exception as e:
                     print(f"Delete batch failed: {e}")
                     for bid in batch_ids:
-                        client.delete('kb_scores', {'id': bid})
+                        _require_kb_write_response(client.delete('kb_scores', {'id': bid}), '评分孤立记录清理失败')
 
         if to_upsert:
             print(f"Upserting {len(to_upsert)} items...")
@@ -4604,8 +4866,7 @@ def _run_scoring_sync():
                 batch = to_upsert[i:i+batch_size]
                 print(f"Upserting batch {i//batch_size + 1}/{total_batches}")
                 resp = client.upsert('kb_scores', batch, on_conflict='kb_id')
-                if resp.status_code >= 400:
-                    print(f"Upsert failed: {resp.text}")
+                _require_kb_write_response(resp, '评分同步写入失败')
 
         print("Sync completed successfully.")
         return {
@@ -4920,8 +5181,7 @@ def _save_ai_prompts_to_prompt_folder(config):
     This runs on every /api/ai/config save.
     """
     try:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        prompt_dir = os.path.join(base_dir, 'prompt')
+        prompt_dir = _resolve_runtime_path('KMATRIX_PROMPT_DIR', os.path.join(_BASE_DIR, 'prompt'), relative_to=_BASE_DIR)
         os.makedirs(prompt_dir, exist_ok=True)
 
         prompts = config.get('ai_prompts') if isinstance(config.get('ai_prompts'), dict) else {}
@@ -6004,8 +6264,12 @@ def kb_compare_ai_merge():
 
     last_error = None
     for attempt in range(3):
+        attempt_started = time.monotonic()
         try:
-            raw = _ai_call_llm(load_ai_config() or {}, system_prompt, user_prompt, temperature=0.1)
+            raw = _ai_call_llm(
+                load_ai_config() or {}, system_prompt, user_prompt,
+                temperature=0.1, max_retries=1, timeout=360
+            )
             result = _ai_repair_mojibake_value(_ai_extract_json(raw))
             if not isinstance(result, dict):
                 raise ValueError('AI 未返回合法 JSON')
@@ -6044,6 +6308,10 @@ def kb_compare_ai_merge():
                     result.get('coverage_checks'),
                 )
 
+            app.logger.info(
+                'KB compare AI attempt %s passed validation in %.2fs',
+                attempt + 1, time.monotonic() - attempt_started
+            )
             return jsonify({
                 'success': True,
                 'data': {
@@ -6060,6 +6328,10 @@ def kb_compare_ai_merge():
                 }
             })
         except Exception as exc:
+            app.logger.warning(
+                'KB compare AI attempt %s failed after %.2fs: %s',
+                attempt + 1, time.monotonic() - attempt_started, str(exc)[:300]
+            )
             last_error = exc
             if attempt < 2:
                 error_hint = str(exc).strip()[:500] if isinstance(exc, ValueError) else ''
@@ -6664,6 +6936,19 @@ def generate_kb_id(client):
         return f"{prefix}0001"
     return f"{prefix}{(max_suffix + 1):04d}"
 
+
+def _is_kb_id_conflict_response(response):
+    """Return true only for a primary/unique conflict on the KB identifier."""
+    if response is None:
+        return False
+    body = str(getattr(response, 'text', '') or '').lower()
+    status = getattr(response, 'status_code', 500)
+    return (
+        status in (409, 500)
+        and ('23505' in body or 'duplicate key' in body or 'unique constraint' in body)
+        and ('question_wiki_id' in body or 'knowledge_base_v1_pkey' in body)
+    )
+
 def _parse_change_meta(val):
     if val is None:
         return {}
@@ -6960,10 +7245,12 @@ def _activity_archive_restore_tags(client, wiki_id, tag_names):
             seen.add(key)
             names.append(name)
 
-    client.delete('kb_item_tags', {
+    delete_response = client.delete('kb_item_tags', {
         'library_type': 'eq.current',
         'question_wiki_id': f'eq.{wiki_id}',
     })
+    if delete_response is None or getattr(delete_response, 'status_code', 500) >= 400:
+        raise RuntimeError(getattr(delete_response, 'text', '') or '清理旧标签映射失败')
     if not names:
         return
 
@@ -7015,7 +7302,7 @@ def _activity_archive_set_index_status(wiki_ids, status, message):
         db.session.rollback()
 
 
-def _activity_archive_write_modifications(client, rows, actor, change_type):
+def _activity_archive_write_modifications(client, rows, actor, change_type, operation_id=''):
     records = []
     for row in rows or []:
         if not isinstance(row, dict):
@@ -7026,16 +7313,82 @@ def _activity_archive_write_modifications(client, rows, actor, change_type):
         # 活动暂存会从主知识库下架，因此在修改记录中按标准删除操作呈现。
         before = _snapshot_mod_fields(row) if change_type in ('activity_archive', 'delete') else None
         after = _snapshot_mod_fields(row) if change_type == 'activity_restore' else None
-        records.append(_build_kb_modification_record(
+        record = _build_kb_modification_record(
             '活动暂存', actor, change_type, wiki_id, before, after,
             _compute_mod_changed_fields(before, after), row,
-        ))
+        )
+        if operation_id:
+            record['operation_id'] = f'{operation_id}:{wiki_id}'
+            _attach_change_meta(record, {'operation_id': record['operation_id']})
+        records.append(record)
     if not records:
         return ''
+    if operation_id:
+        operation_ids = [record['operation_id'] for record in records]
+        existing_rows = client.select_all(
+            'knowledge_base_modifications',
+            filters={'operation_id': _postgrest_in_str(operation_ids)},
+            columns='operation_id,question_wiki_id',
+            page_size=1000,
+        ) or []
+        existing_operation_ids = {
+            str(row.get('operation_id') or '').strip()
+            for row in existing_rows if isinstance(row, dict)
+        }
+        records = [record for record in records if record.get('operation_id') not in existing_operation_ids]
+        if not records:
+            return ''
     response = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', records)
     if response is None or getattr(response, 'status_code', 500) >= 400:
         return getattr(response, 'text', '') if response is not None else '活动操作日志写入失败'
     return ''
+
+
+def _activity_archive_snapshot_conflicts(records, existing_rows):
+    snapshots = {
+        str(record.question_wiki_id): _json_loads_safe(record.record_json)
+        for record in records
+    }
+    conflicts = []
+    for row in existing_rows or []:
+        wiki_id = str(row.get('question_wiki_id') or '').strip()
+        expected = snapshots.get(wiki_id)
+        if not isinstance(expected, dict):
+            conflicts.append(wiki_id)
+            continue
+        for field in _kb_all_fields_allowlist() - {'question_wiki_id', 'review_status'}:
+            if field == 'product_name':
+                matches = _normalize_product_names_for_current(expected.get(field)) == _normalize_product_names_for_current(row.get(field))
+            else:
+                matches = _normalize_mod_diff_value(expected.get(field)) == _normalize_mod_diff_value(row.get(field))
+            if not matches:
+                conflicts.append(wiki_id)
+                break
+    return sorted(set(conflicts))
+
+
+def _activity_archive_finish(client, batch, records, actor):
+    ids = [str(record.question_wiki_id) for record in records]
+    snapshots = {
+        str(record.question_wiki_id): _json_loads_safe(record.record_json)
+        for record in records
+    }
+    audit_error = _activity_archive_write_modifications(
+        client,
+        [snapshots[wiki_id] for wiki_id in ids if isinstance(snapshots.get(wiki_id), dict)],
+        actor,
+        'delete',
+        operation_id=f'activity-archive-{batch.id}',
+    )
+    if audit_error:
+        raise RuntimeError(f'活动暂存操作日志写入失败：{audit_error}')
+
+    batch.status = 'archived'
+    batch.completed_at = batch.completed_at or datetime.now(timezone.utc).replace(tzinfo=None)
+    batch.last_error = ''
+    db.session.commit()
+    _activity_archive_set_index_status(ids, 'inactive', '活动暂存中，已从主知识库移除')
+    return ids
 
 def _extract_change_source_from_change_meta(change_meta):
     meta = _parse_change_meta(change_meta)
@@ -7106,6 +7459,7 @@ def _normalize_mod_diff_value(v):
         return text
     except Exception:
         return v
+
 
 def _normalize_similar_questions_diff_value(v):
     """Compare similar questions as an unordered list while retaining duplicates."""
@@ -7853,9 +8207,36 @@ def _normalize_mod_record(row):
                 or (meta.get('model_id') if isinstance(meta, dict) else None)
                 or (meta.get('target_model') if isinstance(meta, dict) else None) or '')
     model_id = _without_hidden_product_models(str(model_id or '').strip())
-    before_obj = _without_hidden_products_in_snapshot(meta.get('before')) if isinstance(meta, dict) else None
-    after_obj = _without_hidden_products_in_snapshot(meta.get('after')) if isinstance(meta, dict) else None
+    def snapshot_object(value):
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+                return parsed if isinstance(parsed, dict) else None
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    before_snapshot = snapshot_object(meta.get('before'))
+    if before_snapshot is None:
+        before_snapshot = snapshot_object(row.get('before'))
+    after_snapshot = snapshot_object(meta.get('after'))
+    if after_snapshot is None:
+        after_snapshot = snapshot_object(row.get('after'))
+    before_obj = _without_hidden_products_in_snapshot(before_snapshot)
+    after_obj = _without_hidden_products_in_snapshot(after_snapshot)
+    before_snapshot_fields_present = sorted(before_obj.keys()) if isinstance(before_obj, dict) else []
+    after_snapshot_fields_present = sorted(after_obj.keys()) if isinstance(after_obj, dict) else []
     changed_fields = meta.get('changed_fields') if isinstance(meta, dict) else None
+    if not isinstance(changed_fields, list):
+        changed_fields = row.get('changed_fields')
+    if isinstance(changed_fields, str):
+        try:
+            parsed_changed_fields = json.loads(changed_fields)
+        except (TypeError, ValueError):
+            parsed_changed_fields = None
+        changed_fields = parsed_changed_fields if isinstance(parsed_changed_fields, list) else None
     operation_id = row.get('operation_id') or (meta.get('operation_id') if isinstance(meta, dict) else None)
     action_kind = meta.get('action_kind') if isinstance(meta, dict) else None
     association_changes = _without_hidden_product_associations(
@@ -7934,6 +8315,11 @@ def _normalize_mod_record(row):
         'modify_time': mod_time,
         'before': before_obj,
         'after': after_obj,
+        # Keep the original snapshot shape. Compatibility normalization below
+        # may fill absent keys with None for legacy callers, but range exports
+        # must still distinguish a complete snapshot from a sparse diff.
+        '_before_snapshot_fields_present': before_snapshot_fields_present,
+        '_after_snapshot_fields_present': after_snapshot_fields_present,
         'changed_fields': changed_fields,
         'operation_id': operation_id,
         'base_version': row.get('base_version') or (meta.get('base_version') if isinstance(meta, dict) else None),
@@ -8211,6 +8597,10 @@ def update_kb_item():
     raw_payload = request.get_json(silent=True)
     if not isinstance(raw_payload, dict):
         return jsonify({'success': False, 'message': '请求数据格式无效'}), 400
+    context_error = _kd_validate_save_context(raw_payload, str(raw_payload.get('question_wiki_id') or '').strip(),
+                                              not bool(raw_payload.get('question_wiki_id')))
+    if context_error is not None:
+        return context_error
     base_update_time = str(raw_payload.get('base_update_time') or '').strip()
     change_source = _resolve_kb_change_source(raw_payload)
     source_code = _resolve_kb_source_code(raw_payload, change_source)
@@ -8348,9 +8738,14 @@ def update_kb_item():
             op_filters['change_type'] = 'eq.create'
         existing_ops = client.select_all(
             'knowledge_base_modifications', filters=op_filters,
-            columns='question_wiki_id,committed_version', page_size=2, use_formal=False,
+            columns='question_wiki_id,committed_version,change_meta', page_size=2, use_formal=False,
         )
         if existing_ops:
+            duplicate_task_id = str(raw_payload.get('duplicate_check_task_id') or '').strip()
+            previous_meta = _extract_change_meta(existing_ops[0].get('change_meta')) or {}
+            if duplicate_task_id and previous_meta.get('duplicate_check_task_id') != duplicate_task_id:
+                return jsonify({'success': False, 'message': '该保存操作编号属于其他操作，无法关联当前查重任务'}), 409
+
             return jsonify({
                 'success': True, 'idempotent': True, 'mod_log_ok': True,
                 'question_wiki_id': existing_ops[0]['question_wiki_id'],
@@ -8499,10 +8894,15 @@ def update_kb_item():
             before_obj['kb_tags'] = before_tags
             after_obj['kb_tags'] = requested_tags
         changed_fields = _compute_mod_changed_fields(before_obj, after_obj) if kb_id else _compute_mod_changed_fields(None, after_obj)
+        tags_changed = 'kb_tags' in changed_fields
+        content_changed_fields = [field for field in changed_fields if field != 'kb_tags']
 
         # No-op guard: editing existing row without any business-field change should not
         # mark review_status/modification log, and should not create "修改中" noise.
-        if kb_id and isinstance(before_row, dict) and not changed_fields:
+        if kb_id and isinstance(before_row, dict) and not content_changed_fields:
+            if tags_changed:
+                _kb_batch_replace_tags(client, {kb_id: requested_tags})
+                client.commit_deferred_transaction()
             return jsonify({
                 'success': True,
                 'question_wiki_id': kb_id,
@@ -8515,6 +8915,11 @@ def update_kb_item():
                 'mod_log_ok': True,
                 'mod_log_error': ''
             })
+
+        if before_obj is not None:
+            before_obj.pop('kb_tags', None)
+        after_obj.pop('kb_tags', None)
+        changed_fields = content_changed_fields
 
         # Prepare modification record
         modification_record = {key: value for key, value in after_row_for_diff.items() if key in _kb_all_fields_allowlist()}
@@ -8535,6 +8940,7 @@ def update_kb_item():
             'operation_id': operation_id,
             'base_version': base_version,
             'conflict_resolution': conflict_resolution,
+            'duplicate_check_task_id': str(raw_payload.get('duplicate_check_task_id') or '').strip(),
         })
         modification_record['source_code'] = source_code
         modification_record['operation_id'] = operation_id
@@ -8566,10 +8972,31 @@ def update_kb_item():
             if len(response.json() or []) != 1:
                 return jsonify({'success': False, 'conflict': True, 'message': '内容版本并发冲突，未写入知识。'}), 409
         else:
-            saved_id = generate_kb_id(client)
-            data.update(question_wiki_id=saved_id, kb_scope='formal')
+            saved_id = ''
+            insert_response = None
+            max_id_retries = 3
+            for attempt in range(max_id_retries + 1):
+                saved_id = generate_kb_id(client)
+                data.update(question_wiki_id=saved_id, kb_scope='formal')
+                insert_response = client.insert('knowledge_base_v1', data)
+                if 200 <= getattr(insert_response, 'status_code', 500) < 300:
+                    break
+                if not _is_kb_id_conflict_response(insert_response):
+                    _require_kb_write_response(insert_response, '新增知识')
+                if attempt < max_id_retries:
+                    # A PostgreSQL unique violation aborts the active transaction.
+                    # No other writes have happened yet, so restart it before retrying.
+                    if callable(getattr(client, 'rollback_deferred_transaction', None)):
+                        client.rollback_deferred_transaction()
+                        client.begin_kb_revision_transaction()
+            else:
+                return jsonify({
+                    'success': False,
+                    'code': 'kb_id_conflict_retries_exhausted',
+                    'message': '新增知识编号连续冲突，初次尝试后重新取号 3 次仍未成功，请稍后重试。',
+                    'question_wiki_id': saved_id,
+                }), 409
             modification_record.update(kb_id=saved_id, question_wiki_id=saved_id)
-            _require_kb_write_response(client.insert('knowledge_base_v1', data), '新增知识')
         if has_requested_tags and _normalize_mod_diff_value(before_tags) != _normalize_mod_diff_value(requested_tags):
             _kb_batch_replace_tags(client, {saved_id: requested_tags})
         _write_kb_revision_logs(client, modification_record)
@@ -8776,7 +9203,7 @@ def batch_update_kb_items():
                 skipped_ids.append(wiki_id)
                 continue
 
-            if content_changed_fields or tags_changed:
+            if content_changed_fields:
                 after_row['review_status'] = 'modifying'
                 after_row['update_time'] = operation_time
                 update_data = {
@@ -8791,7 +9218,9 @@ def batch_update_kb_items():
             if tags_changed:
                 pending_tag_updates[wiki_id] = after_row['kb_tags']
 
-            if content_changed_fields or tags_changed:
+            if content_changed_fields:
+                before_obj.pop('kb_tags', None)
+                after_obj.pop('kb_tags', None)
                 modification_record = {
                     field: after_row.get(field)
                     for field in _kb_all_fields_allowlist()
@@ -8811,7 +9240,7 @@ def batch_update_kb_items():
                     'source': _resolve_kb_change_source(payload),
                     'before': before_obj,
                     'after': after_obj,
-                    'changed_fields': changed_fields,
+                    'changed_fields': content_changed_fields,
                     'operation_id': operation_id,
                     'batch_operation': True
                 })
@@ -8863,6 +9292,12 @@ def delete_kb_item():
         ):
             return jsonify({'success': False, 'message': '请选择有效的知识记录'}), 400
         ids = list(dict.fromkeys(value.strip() for value in raw_ids))
+        expected_versions = data.get('expected_versions')
+        if 'expected_versions' in data and (
+            not isinstance(expected_versions, dict)
+            or any(type(expected_versions.get(wiki_id)) is not int for wiki_id in ids)
+        ):
+            return jsonify({'success': False, 'message': '删除记录的版本快照无效，请重新对比。'}), 400
         change_source = _resolve_kb_change_source(data)
         operation_id = str(data.get('operation_id') or '').strip() or f'kb-delete-{uuid.uuid4()}'
         if not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', operation_id):
@@ -8882,6 +9317,12 @@ def delete_kb_item():
         if missing_ids:
             return jsonify({'success': False, 'code': 'delete_items_not_found',
                             'message': '部分知识记录不存在，未执行删除。', 'missing_ids': missing_ids}), 404
+        if expected_versions is not None:
+            changed_ids = [item['question_wiki_id'] for item in items
+                           if int(item.get('content_version') or 1) != expected_versions[item['question_wiki_id']]]
+            if changed_ids:
+                return jsonify({'success': False, 'conflict': True, 'changed_ids': changed_ids,
+                                'message': '知识版本已变化，未执行删除。请重新对比后再提交。'}), 409
 
         existing_delete_logs = client.select_all(
             'knowledge_base_modifications',
@@ -8935,6 +9376,194 @@ def delete_kb_item():
 
         client.commit_deferred_transaction()
         return jsonify({'success': True, 'count': len(ids), 'newly_marked_count': len(records)})
+    except Exception as exc:
+        traceback.print_exc()
+        return jsonify({'success': False, 'message': str(exc)}), 500
+    finally:
+        _finish_kb_revision_write(client)
+
+
+@app.route('/api/kb/compare/commit', methods=['POST'])
+@login_required
+def commit_kb_compare_merge():
+    """Commit a comparison merge, selected tags, and delete marks in one PG transaction."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'success': False, 'message': '请求数据格式无效'}), 400
+    base_id = str(payload.get('question_wiki_id') or '').strip()
+    raw_delete_ids = payload.get('delete_ids') or []
+    expected_versions = payload.get('expected_versions') or {}
+    if not base_id or not isinstance(raw_delete_ids, list) or not isinstance(expected_versions, dict):
+        return jsonify({'success': False, 'message': '缺少主 KB、删除列表或版本快照'}), 400
+    delete_ids = list(dict.fromkeys(
+        str(value).strip() for value in raw_delete_ids
+        if isinstance(value, str) and str(value).strip() and str(value).strip() != base_id
+    ))
+    all_ids = list(dict.fromkeys([base_id, *delete_ids]))
+    try:
+        expected_versions = {str(key).strip(): int(value) for key, value in expected_versions.items()}
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': '版本快照格式无效'}), 400
+    if any(wiki_id not in expected_versions for wiki_id in all_ids):
+        return jsonify({'success': False, 'message': '缺少参与合并知识的版本快照'}), 400
+
+    client = None
+    try:
+        client = get_supabase_client()
+        if (error := _kb_revision_client_error(client)) is not None:
+            return error
+        client.begin_kb_revision_transaction()
+        rows = []
+        for start in range(0, len(all_ids), 500):
+            rows.extend(client.select_all(
+                'knowledge_base_v1', filters={
+                    'question_wiki_id': _postgrest_in_str(all_ids[start:start + 500]),
+                    'kb_scope': 'eq.formal',
+                }, order_by='question_wiki_id', use_formal=False,
+            ) or [])
+        row_by_id = {
+            str(row.get('question_wiki_id') or '').strip(): row
+            for row in rows if isinstance(row, dict)
+        }
+        missing = [wiki_id for wiki_id in all_ids if wiki_id not in row_by_id]
+        if missing:
+            return jsonify({'success': False, 'code': 'compare_rows_missing',
+                            'message': '部分参与合并的知识已不存在，未提交。', 'missing_ids': missing}), 404
+        stale_ids = []
+        for wiki_id in all_ids:
+            row = row_by_id[wiki_id]
+            try:
+                current_version = int(row.get('content_version') or 1)
+            except (TypeError, ValueError):
+                current_version = 1
+            if current_version != expected_versions[wiki_id]:
+                stale_ids.append(wiki_id)
+        if stale_ids:
+            return jsonify({'success': False, 'conflict': True, 'code': 'compare_version_conflict',
+                            'message': '知识版本已变化，请拉取最新内容后重新比较。',
+                            'changed_ids': stale_ids}), 409
+
+        operation_id = str(payload.get('operation_id') or '').strip() or f'kb-compare-{uuid.uuid4()}'
+        if not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', operation_id):
+            return jsonify({'success': False, 'message': 'operation_id 格式无效'}), 400
+        source = _resolve_kb_change_source(payload)
+        base_row = row_by_id[base_id]
+        requested_tags = payload.get('kb_tags') if isinstance(payload.get('kb_tags'), list) else None
+        changes = {key: payload[key] for key in _kb_all_fields_allowlist() if key in payload}
+        changes.pop('question_wiki_id', None)
+        changes.pop('review_status', None)
+        if 'product_name' in changes:
+            product_value = str(changes.get('product_name') or '').strip()
+            valid_map, valid_set = get_all_valid_models()
+            valid, invalid = validate_product_string(product_value, valid_map, valid_set) if product_value else ([], [])
+            if invalid:
+                return jsonify({'success': False, 'message': f'包含未知型号: {", ".join(invalid)}'}), 400
+            changes['product_name'] = ', '.join(valid)
+        for field in ('similar_questions', 'error_list', 'keyword_list', 'image_urls', 'video_urls', 'file_urls'):
+            if field not in changes:
+                continue
+            value = changes[field]
+            if isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                    value = parsed if isinstance(parsed, (list, dict)) else _split_text_list_value(value)
+                except Exception:
+                    value = _split_text_list_value(value)
+            changes[field] = json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else value
+        if 'if_bm25' in changes:
+            changes['if_bm25'] = str(changes['if_bm25']).strip().lower() in ('true', '1', 'yes', '是')
+
+        before_tags = _kb_batch_fetch_tags_by_id(client, [base_id]).get(base_id, []) if requested_tags is not None else []
+        before_obj = _snapshot_mod_fields(base_row)
+        after_row = dict(base_row)
+        after_row.update(changes)
+        if requested_tags is not None:
+            after_row['kb_tags'] = _kb_batch_normalize_list(requested_tags, 'kb_tags')
+            before_obj['kb_tags'] = before_tags
+        after_obj = _snapshot_mod_fields(after_row)
+        changed_fields = _compute_mod_changed_fields(before_obj, after_obj)
+        tags_changed = 'kb_tags' in changed_fields
+        content_fields = [field for field in changed_fields if field != 'kb_tags']
+        now = _now_iso_with_tz()
+        edit_count = 0
+        if content_fields:
+            try:
+                base_version = int(base_row.get('content_version') or 1)
+            except (TypeError, ValueError):
+                base_version = 1
+            after_row['content_version'] = base_version + 1
+            after_row['update_time'] = now
+            after_row['review_status'] = 'creating' if base_row.get('review_status') == 'creating' else 'modifying'
+            field_to_column = {'products': 'product_name'}
+            update_payload = {
+                field_to_column.get(field, field): after_row.get(field_to_column.get(field, field))
+                for field in content_fields
+            }
+            update_payload.update({
+                'content_version': base_version + 1,
+                'update_time': now,
+                'review_status': after_row['review_status'],
+            })
+            response = _require_kb_write_response(client.update(
+                'knowledge_base_v1', update_payload, {
+                    'question_wiki_id': f'eq.{base_id}', 'kb_scope': 'eq.formal',
+                    'content_version': f'eq.{base_version}',
+                }, returning=True,
+            ), '保存合并后的主知识')
+            if len(response.json() or []) != 1:
+                return jsonify({'success': False, 'conflict': True,
+                                'message': '主知识内容版本已变化，未提交合并。'}), 409
+            record = _build_kb_modification_record(
+                source, current_user.username if current_user.is_authenticated else 'system',
+                'edit', base_id, before_obj, after_obj, content_fields, base_row=after_row,
+            )
+            record.update({
+                'operation_id': operation_id,
+                'base_version': base_version,
+                'committed_version': base_version + 1,
+            })
+            _write_kb_revision_logs(client, [record])
+            edit_count = 1
+        if requested_tags is not None and tags_changed:
+            _kb_batch_replace_tags(client, {base_id: after_row['kb_tags']})
+
+        delete_records = []
+        for wiki_id in delete_ids:
+            row = row_by_id[wiki_id]
+            if row.get('review_status') == 'deleting':
+                return jsonify({'success': False, 'message': f'{wiki_id} 已处于删除中，未提交合并。'}), 409
+            before = _snapshot_mod_fields(row)
+            record = _build_kb_modification_record(
+                source, current_user.username if current_user.is_authenticated else 'system',
+                'delete', wiki_id, before, None, _compute_mod_changed_fields(before, None), base_row=row,
+            )
+            record['operation_id'] = operation_id
+            delete_records.append(record)
+        for record in delete_records:
+            wiki_id = str(record.get('kb_id') or '').strip()
+            row = row_by_id[wiki_id]
+            try:
+                version = int(row.get('content_version') or 1)
+            except (TypeError, ValueError):
+                version = 1
+            response = _require_kb_write_response(client.update(
+                'knowledge_base_v1', {'review_status': 'deleting'}, {
+                    'question_wiki_id': f'eq.{wiki_id}', 'kb_scope': 'eq.formal',
+                    'content_version': f'eq.{version}',
+                    'review_status': f"eq.{row.get('review_status') or 'unadjusted'}",
+                }, returning=True,
+            ), f'标记 {wiki_id} 删除中')
+            if len(response.json() or []) != 1:
+                raise RuntimeError(f'{wiki_id} 状态已变化，未提交合并')
+        if delete_records:
+            _write_kb_revision_logs(client, delete_records)
+
+        client.commit_deferred_transaction()
+        return jsonify({
+            'success': True, 'question_wiki_id': base_id, 'edit_count': edit_count,
+            'delete_count': len(delete_records), 'tags_saved': requested_tags is not None,
+            'operation_id': operation_id,
+        })
     except Exception as exc:
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(exc)}), 500
@@ -9038,7 +9667,7 @@ def create_activity_archive():
         )
         db.session.add(batch)
         db.session.flush()
-        db.session.add_all([
+        archive_records = [
             ActivityArchiveRecord(
                 batch_id=batch.id,
                 question_wiki_id=wiki_id,
@@ -9047,7 +9676,8 @@ def create_activity_archive():
                 original_update_time=str(rows_by_id[wiki_id].get('update_time') or ''),
             )
             for wiki_id in ids
-        ])
+        ]
+        db.session.add_all(archive_records)
         db.session.commit()
 
         deletion = _delete_kb_items_physical(client, ids)
@@ -9062,15 +9692,19 @@ def create_activity_archive():
                 'detail': batch.last_error,
             }), 502
 
-        batch.status = 'archived'
-        batch.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        batch.last_error = ''
-        db.session.commit()
-        _activity_archive_set_index_status(ids, 'inactive', '活动暂存中，已从主知识库移除')
-        log_error = _activity_archive_write_modifications(client, [rows_by_id[wiki_id] for wiki_id in ids], actor, 'delete')
         warnings = list(deletion.get('warnings') or [])
-        if log_error:
-            warnings.append('活动暂存操作日志写入失败')
+        try:
+            _activity_archive_finish(client, batch, archive_records, actor)
+        except Exception as archive_exc:
+            batch.status = 'archive_failed'
+            batch.last_error = str(archive_exc)[:2000]
+            db.session.commit()
+            return jsonify({
+                'success': False,
+                'batch_id': batch.id,
+                'message': '内容已从主库移除，但暂存审计未完成；请重试暂存以完成对账。',
+                'detail': batch.last_error,
+            }), 502
         return jsonify({
             'success': True,
             'batch_id': batch.id,
@@ -9080,7 +9714,74 @@ def create_activity_archive():
     except Exception as exc:
         db.session.rollback()
         traceback.print_exc()
+        batch_id = str(getattr(locals().get('batch'), 'id', '') or '')
+        if batch_id:
+            failed_batch = db.session.get(ActivityArchiveBatch, batch_id)
+            if failed_batch:
+                failed_batch.status = 'archive_failed'
+                failed_batch.last_error = str(exc)[:2000]
+                db.session.commit()
+                return jsonify({
+                    'success': False,
+                    'batch_id': batch_id,
+                    'message': '活动暂存未能完成；可在批次列表核对后重试。',
+                    'detail': failed_batch.last_error,
+                }), 502
         return jsonify({'success': False, 'message': str(exc)}), 500
+
+
+@app.route('/api/kb/activity-archives/<batch_id>/retry-archive', methods=['POST'])
+@login_required
+def retry_activity_archive(batch_id):
+    batch = db.session.get(ActivityArchiveBatch, str(batch_id))
+    if not batch:
+        return jsonify({'success': False, 'message': '活动暂存批次不存在'}), 404
+    if batch.status != 'archive_failed':
+        return jsonify({'success': False, 'message': '只有暂存异常批次可以重试'}), 409
+    records = ActivityArchiveRecord.query.filter_by(batch_id=batch.id).order_by(ActivityArchiveRecord.id).all()
+    if not records:
+        return jsonify({'success': False, 'message': '活动暂存批次没有可核对内容'}), 409
+    client = get_supabase_client()
+    if not client:
+        return jsonify({'success': False, 'message': '本地主库未配置'}), 500
+    _activity_archive_require_immediate_persistence(client)
+
+    try:
+        claimed = ActivityArchiveBatch.query.filter(
+            ActivityArchiveBatch.id == batch.id,
+            ActivityArchiveBatch.status == 'archive_failed',
+        ).update({'status': 'archiving', 'last_error': ''}, synchronize_session=False)
+        if claimed != 1:
+            db.session.rollback()
+            return jsonify({'success': False, 'message': '该批次已被其他暂存任务占用，请刷新状态后重试。'}), 409
+        db.session.commit()
+        db.session.refresh(batch)
+
+        ids = [str(record.question_wiki_id) for record in records]
+        existing_rows = _activity_archive_rows(client, ids)
+        conflicts = _activity_archive_snapshot_conflicts(records, existing_rows)
+        if conflicts:
+            raise RuntimeError('主库中以下编号的内容已变化，未继续移除：' + '、'.join(conflicts))
+
+        deletion = _delete_kb_items_physical(client, ids)
+        if not deletion.get('success'):
+            raise RuntimeError(str(deletion.get('message') or '主库移除失败'))
+        actor = current_user.username if current_user.is_authenticated else 'system'
+        _activity_archive_finish(client, batch, records, actor)
+        return jsonify({
+            'success': True,
+            'batch_id': batch.id,
+            'record_count': len(ids),
+            'warnings': list(deletion.get('warnings') or []),
+        })
+    except Exception as exc:
+        db.session.rollback()
+        batch = db.session.get(ActivityArchiveBatch, str(batch_id))
+        if batch:
+            batch.status = 'archive_failed'
+            batch.last_error = str(exc)[:2000]
+            db.session.commit()
+        return jsonify({'success': False, 'batch_id': str(batch_id), 'message': str(exc)}), 502
 
 
 @app.route('/api/kb/activity-archives/<batch_id>/restore', methods=['POST'])
@@ -9093,8 +9794,8 @@ def restore_activity_archive(batch_id):
     batch = db.session.get(ActivityArchiveBatch, str(batch_id))
     if not batch:
         return jsonify({'success': False, 'message': '活动暂存批次不存在'}), 404
-    if batch.status != 'archived':
-        return jsonify({'success': False, 'message': '只有已暂存的活动批次可以恢复'}), 409
+    if batch.status not in ('archived', 'restore_failed'):
+        return jsonify({'success': False, 'message': '只有已暂存或恢复失败的活动批次可以恢复'}), 409
 
     records = ActivityArchiveRecord.query.filter_by(batch_id=batch.id).order_by(ActivityArchiveRecord.id).all()
     if not records:
@@ -9107,25 +9808,60 @@ def restore_activity_archive(batch_id):
 
     try:
         ids = [str(record.question_wiki_id) for record in records]
+        claimed = ActivityArchiveBatch.query.filter(
+            ActivityArchiveBatch.id == batch.id,
+            ActivityArchiveBatch.status.in_(('archived', 'restore_failed')),
+        ).update({
+            'status': 'restoring',
+            'last_error': '',
+        }, synchronize_session=False)
+        if claimed != 1:
+            db.session.rollback()
+            return jsonify({'success': False, 'message': '该批次已被其他恢复任务占用，请刷新状态后重试。'}), 409
+        db.session.commit()
+        db.session.refresh(batch)
+
         existing_rows = _activity_archive_rows(client, ids)
-        existing_ids = sorted({
-            str(row.get('question_wiki_id') or '').strip()
+        existing_by_id = {
+            str(row.get('question_wiki_id') or '').strip(): row
             for row in existing_rows if isinstance(row, dict) and str(row.get('question_wiki_id') or '').strip()
-        })
-        if existing_ids:
+        }
+        snapshots_by_id = {}
+        for record in records:
+            snapshot = _json_loads_safe(record.record_json)
+            if not isinstance(snapshot, dict):
+                raise ValueError(f'活动暂存记录 {record.question_wiki_id} 的内容快照无效')
+            snapshots_by_id[str(record.question_wiki_id)] = snapshot
+
+        conflicting_ids = []
+        for wiki_id, existing_row in existing_by_id.items():
+            expected_row = snapshots_by_id.get(wiki_id, {})
+            fields = _kb_all_fields_allowlist() - {'question_wiki_id', 'review_status'}
+            for field in fields:
+                expected = expected_row.get(field)
+                actual = existing_row.get(field)
+                if field == 'product_name':
+                    matches = _normalize_product_names_for_current(expected) == _normalize_product_names_for_current(actual)
+                else:
+                    matches = _normalize_mod_diff_value(expected) == _normalize_mod_diff_value(actual)
+                if not matches:
+                    conflicting_ids.append(wiki_id)
+                    break
+        if conflicting_ids:
+            batch.status = 'restore_failed'
+            batch.last_error = '主库存在与暂存快照内容不一致的编号：' + '、'.join(sorted(conflicting_ids))
+            db.session.commit()
             return jsonify({
                 'success': False,
-                'message': '部分活动知识已存在于主库，为避免覆盖已阻止恢复。',
-                'conflict_ids': existing_ids,
+                'message': '部分活动知识已存在且内容与暂存快照不同，为避免覆盖已阻止恢复。',
+                'conflict_ids': sorted(conflicting_ids),
             }), 409
 
         now = _now_iso_with_tz()
         restore_rows = []
         tag_names_by_wiki_id = {}
         for record in records:
-            row = _json_loads_safe(record.record_json)
-            if not isinstance(row, dict):
-                raise ValueError(f'活动暂存记录 {record.question_wiki_id} 的内容快照无效')
+            row = snapshots_by_id[str(record.question_wiki_id)]
             row = dict(row)
             row['question_wiki_id'] = record.question_wiki_id
             row['review_status'] = 'modifying'
@@ -9134,9 +9870,14 @@ def restore_activity_archive(batch_id):
             parsed_tags = _json_loads_safe(record.tag_names_json)
             tag_names_by_wiki_id[record.question_wiki_id] = parsed_tags if isinstance(parsed_tags, list) else []
 
-        response = client.insert('knowledge_base_v1', restore_rows)
-        if response is None or getattr(response, 'status_code', 500) >= 400:
-            raise RuntimeError(getattr(response, 'text', '') if response is not None else '恢复主知识库失败')
+        missing_restore_rows = [
+            row for row in restore_rows
+            if str(row.get('question_wiki_id') or '').strip() not in existing_by_id
+        ]
+        if missing_restore_rows:
+            response = client.insert('knowledge_base_v1', missing_restore_rows)
+            if response is None or getattr(response, 'status_code', 500) >= 400:
+                raise RuntimeError(getattr(response, 'text', '') if response is not None else '恢复主知识库失败')
 
         restored_rows = _activity_archive_rows(client, ids)
         restored_ids = {
@@ -9147,15 +9888,17 @@ def restore_activity_archive(batch_id):
         if missing_ids:
             raise RuntimeError(f'恢复校验失败，仍缺少 {len(missing_ids)} 条内容')
 
-        warnings = []
         for wiki_id, tag_names in tag_names_by_wiki_id.items():
-            try:
-                _activity_archive_restore_tags(client, wiki_id, tag_names)
-            except Exception as tag_exc:
-                warnings.append(f'{wiki_id} 的标签未恢复')
-                print(f'[WARN] restore activity archive tags failed for {wiki_id}: {tag_exc}')
+            _activity_archive_restore_tags(client, wiki_id, tag_names)
 
         actor = current_user.username if current_user.is_authenticated else 'system'
+        operation_id = f'activity-restore-{batch.id}'
+        log_error = _activity_archive_write_modifications(
+            client, restore_rows, actor, 'activity_restore', operation_id=operation_id,
+        )
+        if log_error:
+            raise RuntimeError(f'活动恢复操作日志写入失败：{log_error}')
+
         for record in records:
             record.restored_at = datetime.now(timezone.utc).replace(tzinfo=None)
         batch.status = 'restored'
@@ -9163,14 +9906,11 @@ def restore_activity_archive(batch_id):
         batch.last_error = ''
         db.session.commit()
         _activity_archive_set_index_status(ids, 'pending', '活动内容已恢复，等待下一次索引构建')
-        log_error = _activity_archive_write_modifications(client, restore_rows, actor, 'activity_restore')
-        if log_error:
-            warnings.append('活动恢复操作日志写入失败')
         return jsonify({
             'success': True,
             'batch_id': batch.id,
             'record_count': len(ids),
-            'warnings': warnings,
+            'warnings': [],
         })
     except Exception as exc:
         db.session.rollback()
@@ -9422,39 +10162,7 @@ def put_kb_item_tags():
             client.commit_deferred_transaction()
             return jsonify({'success': True, 'count': len(before_tags), 'changed': False,
                             'mod_log_ok': True, 'tags_saved': True})
-
-        try:
-            base_version = int(base_row.get('content_version') or 1)
-        except (TypeError, ValueError):
-            base_version = 1
-        committed_version = base_version + 1
-        status = 'creating' if base_row.get('review_status') == 'creating' else 'modifying'
-        updated = _require_kb_write_response(client.update('knowledge_base_v1', {
-            'review_status': status,
-            'content_version': committed_version,
-            'update_time': _now_iso_with_tz(),
-        }, {
-            'question_wiki_id': f'eq.{wiki_id}', 'kb_scope': 'eq.formal',
-            'content_version': f'eq.{base_version}',
-        }, returning=True), '更新知识版本')
-        if len(updated.json() or []) != 1:
-            return jsonify({'success': False, 'conflict': True,
-                            'message': '知识内容已被其他操作修改，请刷新后重试。'}), 409
-
         _kb_batch_replace_tags(client, {wiki_id: normalized})
-        before_obj = _snapshot_mod_fields(base_row)
-        after_obj = dict(before_obj)
-        before_obj['kb_tags'] = before_tags
-        after_obj['kb_tags'] = normalized
-        record = _build_kb_modification_record(
-            _resolve_kb_change_source(data),
-            current_user.username if current_user.is_authenticated else 'system',
-            'edit', wiki_id, before_obj, after_obj,
-            _compute_mod_changed_fields(before_obj, after_obj), base_row=base_row,
-        )
-        record.update(operation_id=operation_id, base_version=base_version,
-                      committed_version=committed_version)
-        _write_kb_revision_logs(client, record)
         client.commit_deferred_transaction()
         return jsonify({'success': True, 'count': len(normalized), 'changed': True,
                         'mod_log_ok': True, 'tags_saved': True})
@@ -9952,6 +10660,7 @@ def export_kb_modifications_raw():
     kb_id = request.args.get('kb_id')
     product = request.args.get('product')
     question = request.args.get('question')
+    answer = request.args.get('answer')
     modifier = request.args.get('modifier')
     source_module = request.args.get('source_module')
     operation = request.args.get('operation')
@@ -9967,6 +10676,8 @@ def export_kb_modifications_raw():
         filters['kb_id'] = f"ilike.*{kb_id}*"
     if question:
         filters['question'] = f"ilike.*{question}*"
+    if answer:
+        filters['answer'] = f"ilike.*{answer}*"
     if modifier:
         filters['modifier'] = f"ilike.*{modifier}*"
 
@@ -10067,6 +10778,101 @@ def _mod_products_changed(it):
         return b != a
     return False
 
+
+def _smart_merge_has_exported_content_change(item):
+    """Whether an edit changed a field that appears in the smart-merge XLSX."""
+    export_fields = {
+        'question', 'question_type', 'answer', 'answer_type', 'error_list',
+        'keyword_list', 'similar_questions', 'if_bm25', 'image_urls',
+        'video_urls', 'file_urls', 'link_type', 'link_url', 'products', 'product_name',
+    }
+    changed_fields = item.get('changed_fields') if isinstance(item, dict) else None
+    before = item.get('before') if isinstance(item, dict) else None
+    after = item.get('after') if isinstance(item, dict) else None
+    compared_fields = set()
+    if isinstance(before, dict) and isinstance(after, dict):
+        for field in export_fields:
+            aliases = ('products', 'product_name') if field in ('products', 'product_name') else (field,)
+            before_key = next((key for key in aliases if key in before), None)
+            after_key = next((key for key in aliases if key in after), None)
+            if before_key is None or after_key is None:
+                continue
+            compared_fields.add(field)
+            before_value = before.get(before_key)
+            after_value = after.get(after_key)
+            if field in ('products', 'product_name'):
+                changed = _normalize_product_names_for_current(before_value) != _normalize_product_names_for_current(after_value)
+            else:
+                changed = _normalize_mod_diff_value(before_value) != _normalize_mod_diff_value(after_value)
+            if changed:
+                return True
+
+    if isinstance(changed_fields, list):
+        changed_export_fields = export_fields.intersection(
+            str(field or '').strip() for field in changed_fields
+        )
+        # Sparse legacy snapshots cannot disprove a field-level change recorded
+        # by changed_fields when that field is absent from one side.
+        if changed_export_fields - compared_fields:
+            return True
+    return False
+
+def _resolve_kb_version_snapshot(target_version, current_row, events, fields):
+    """Resolve only complete snapshots connected by explicit consecutive revisions."""
+    required = set(fields) | {'products'}
+
+    def version(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def snapshot(event, side):
+        value = event.get(side)
+        if not isinstance(value, dict):
+            return {}
+        present = event.get('_' + side + '_snapshot_fields_present', value.keys())
+        result = {key: value.get(key) for key in present if key in value}
+        if 'product_name' in result:
+            result['products'] = result.pop('product_name')
+        return result
+
+    target_version = version(target_version)
+    if target_version is None:
+        return None
+    known = {}
+    current_version = version(current_row.get('content_version'))
+    current_snapshot = dict(current_row)
+    if 'product_name' in current_snapshot:
+        current_snapshot['products'] = current_snapshot.pop('product_name')
+    if current_version is not None and required <= current_snapshot.keys():
+        known[current_version] = {key: current_snapshot[key] for key in required}
+    edges = []
+    for event in events:
+        base = version(event.get('base_version'))
+        committed = version(event.get('committed_version'))
+        before, after = snapshot(event, 'before'), snapshot(event, 'after')
+        for revision, value in ((base, before), (committed, after)):
+            if revision is not None and required <= value.keys():
+                known[revision] = {key: value[key] for key in required}
+        if base is None or committed != base + 1:
+            continue
+        changed = event.get('changed_fields')
+        if not isinstance(changed, list) or not changed:
+            continue
+        relevant = {('products' if key == 'product_name' else key) for key in changed} & required
+        edges.append((base, committed, before, after, relevant))
+    while target_version not in known:
+        previous_count = len(known)
+        for base, committed, before, after, changed in edges:
+            for source, destination, delta in ((base, committed, after), (committed, base, before)):
+                if source in known and destination not in known and changed <= delta.keys():
+                    known[destination] = {**known[source], **{key: delta[key] for key in changed}}
+        if len(known) == previous_count:
+            return None
+    return known[target_version]
+
+
 @app.route('/api/kb/modifications/smart_merge_export', methods=['GET'])
 @login_required
 def export_kb_modifications_smart_merge():
@@ -10077,11 +10883,13 @@ def export_kb_modifications_smart_merge():
     kb_id = request.args.get('kb_id')
     product = request.args.get('product')
     question = request.args.get('question')
+    answer = request.args.get('answer')
     modifier = request.args.get('modifier')
     source_module = request.args.get('source_module')
     operation = request.args.get('operation')
     start_time = request.args.get('start_time')
     end_time = request.args.get('end_time')
+    range_snapshot = str(request.args.get('range_snapshot') or '').strip().lower() in ('1', 'true', 'yes', 'y')
 
     filters = {}
     if _formal_release_filter_enabled():
@@ -10090,12 +10898,26 @@ def export_kb_modifications_smart_merge():
         filters['kb_id'] = f"ilike.*{kb_id}*"
     if question:
         filters['question'] = f"ilike.*{question}*"
+    if answer:
+        filters['answer'] = f"ilike.*{answer}*"
     if modifier:
         filters['modifier'] = f"ilike.*{modifier}*"
 
     and_conditions = []
     st = _safe_parse_dt(start_time)
     et = _safe_parse_dt(end_time)
+    if st and st.tzinfo is None:
+        st = st.astimezone()
+    if et and et.tzinfo is None:
+        et = et.astimezone()
+    start_timestamp = st.timestamp() if st else None
+    end_timestamp = et.timestamp() if et else None
+    if range_snapshot and not (st or et):
+        return jsonify({'success': False, 'message': '按时间范围导出时，请至少填写开始时间或结束时间。'}), 400
+    if range_snapshot and ((start_time and not st) or (end_time and not et)):
+        return jsonify({'success': False, 'message': '时间范围格式无效，请重新选择开始时间和结束时间。'}), 400
+    if range_snapshot and start_timestamp is not None and end_timestamp is not None and start_timestamp > end_timestamp:
+        return jsonify({'success': False, 'message': '开始时间不能晚于结束时间。'}), 400
     if st:
         and_conditions.append(f"modification_time.gte.{st.isoformat()}")
     if et:
@@ -10104,8 +10926,39 @@ def export_kb_modifications_smart_merge():
         filters['and'] = f"({','.join(and_conditions)})"
 
     try:
+        excluded_new_source_aliases = {
+            'full_import', '全量导入', 'copy', 'kb_copy', 'clone', 'kb_clone',
+            '复制', '克隆', 'batch_import', 'bulk_import', '批量导入',
+        }
+        known_new_sources = (
+            {str(value).lower() for value in SOURCE_CODE_LABELS}
+            | {str(value).lower() for value in SOURCE_CODE_BY_LEGACY_LABEL}
+            | {'知识库管理'}
+            | excluded_new_source_aliases
+        )
+
+        def annotate_new_source(item, raw_row):
+            operation_name = str(item.get('change_type') or item.get('opera') or '').strip().lower()
+            if operation_name not in ('create', 'insert', 'add', '新增', '增加'):
+                return True
+            meta = _extract_change_meta(raw_row.get('change_meta')) or {}
+            raw_sources = [
+                raw_row.get('source_code'), raw_row.get('source_module'),
+                meta.get('source_code'), meta.get('source_module'), meta.get('source'),
+            ]
+            normalized_sources = {
+                str(value).strip().lower() for value in raw_sources if str(value or '').strip()
+            }
+            if not normalized_sources.intersection(known_new_sources):
+                item['_smart_merge_unknown_new_source'] = True
+            excluded = bool(normalized_sources & excluded_new_source_aliases)
+            if excluded:
+                item['_smart_merge_excluded_new'] = True
+            return not excluded
+
         filtered_raw = client.select_all('knowledge_base_modifications', order_by='id', order_dir='desc', filters=filters, page_size=1000)
         filtered_norm = []
+        unknown_new_source_ids = set()
         for r in (filtered_raw or []):
             it = _normalize_mod_record(r)
             if not it or it.get('archived_at'):
@@ -10116,12 +10969,46 @@ def export_kb_modifications_smart_merge():
                 continue
             if product and str(product).lower() not in str(it.get('products') or '').lower():
                 continue
+            annotate_new_source(it, r)
             filtered_norm.append(it)
 
         archived_keys = _get_archived_mod_keys()
         filtered_norm = [it for it in filtered_norm if not _is_archived_mod_item(it, archived_keys)]
+        unknown_new_source_ids.update(
+            str(item.get('question_wiki_id') or item.get('kb_id') or '').strip()
+            for item in filtered_norm
+            if item.get('_smart_merge_unknown_new_source')
+        )
 
-        ids = sorted(list({str(it.get('question_wiki_id') or '').strip() for it in filtered_norm if str(it.get('question_wiki_id') or '').strip()}))
+        if unknown_new_source_ids:
+            unknown_ids = sorted(value for value in unknown_new_source_ids if value)
+            return jsonify({
+                'success': False,
+                'message': '新增记录来源为空或无法识别，已暂停整份智能合并导出。请核对 KB 编号：' + '、'.join(unknown_ids),
+                'repair_required': True,
+                'question_wiki_ids': unknown_ids,
+            }), 409
+
+        grouped_candidate_rows = {}
+        for item in filtered_norm:
+            wiki_id = str(item.get('question_wiki_id') or '').strip()
+            if wiki_id:
+                grouped_candidate_rows.setdefault(wiki_id, []).append(item)
+        eligible_candidate_rows = {}
+        for wiki_id, rows in grouped_candidate_rows.items():
+            qualifying = []
+            for row in rows:
+                operation_name = str(row.get('change_type') or row.get('opera') or '').strip().lower()
+                if operation_name in ('create', 'insert', 'add', '新增', '增加'):
+                    if not row.get('_smart_merge_excluded_new'):
+                        qualifying.append(row)
+                elif operation_name in ('delete', 'del', 'remove', 'rm', '删除'):
+                    qualifying.append(row)
+                elif _smart_merge_has_exported_content_change(row):
+                    qualifying.append(row)
+            if qualifying:
+                eligible_candidate_rows[wiki_id] = rows
+        ids = sorted(eligible_candidate_rows)
         if not ids:
             df = pd.DataFrame([])
             output = io.BytesIO()
@@ -10159,8 +11046,10 @@ def export_kb_modifications_smart_merge():
             filters=kb_filters,
             order_by='question_wiki_id',
             order_dir='asc',
-            columns='question_wiki_id,question,answer,question_type,answer_type,if_bm25,similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,link_type,link_url,product_name',
-            page_size=1000
+            columns='question_wiki_id,question,answer,question_type,answer_type,if_bm25,similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,link_type,link_url,product_name,content_version',
+            page_size=1000,
+            # 修改记录按管理端的主表状态导出，包含尚无已发布机型关联的正式知识。
+            use_formal=False,
         ) or []
         kb_map = {}
         for r in kb_rows:
@@ -10182,20 +11071,42 @@ def export_kb_modifications_smart_merge():
         for r in all_mod_rows:
             it = _normalize_mod_record(r)
             if it and not it.get('archived_at'):
+                annotate_new_source(it, r)
                 all_mod_norm.append(it)
         all_mod_norm = [it for it in all_mod_norm if not _is_archived_mod_item(it, archived_keys)]
-
-        def modification_timestamp(item):
-            parsed = _safe_parse_dt(item.get('modification_time'))
-            return parsed.timestamp() if parsed else float('-inf')
-
-        all_mod_norm.sort(key=modification_timestamp, reverse=True)
+        unknown_new_source_ids.update(
+            str(item.get('question_wiki_id') or item.get('kb_id') or '').strip()
+            for item in all_mod_norm
+            if item.get('_smart_merge_unknown_new_source')
+            and str(item.get('question_wiki_id') or item.get('kb_id') or '').strip() in eligible_candidate_rows
+        )
+        if unknown_new_source_ids:
+            unknown_ids = sorted(value for value in unknown_new_source_ids if value)
+            return jsonify({
+                'success': False,
+                'message': '新增记录来源为空或无法识别，已暂停整份智能合并导出。请核对 KB 编号：' + '、'.join(unknown_ids),
+                'repair_required': True,
+                'question_wiki_ids': unknown_ids,
+            }), 409
 
         by_id = {}
         for it in all_mod_norm:
             wid = str(it.get('question_wiki_id') or '').strip()
             if wid:
                 by_id.setdefault(wid, []).append(it)
+
+        def modification_order_key(item):
+            parsed = _safe_parse_dt(item.get('modification_time'))
+            timestamp = parsed.timestamp() if parsed else float('-inf')
+            raw_id = item.get('supabase_id')
+            try:
+                stable_id = (1, int(raw_id))
+            except (TypeError, ValueError):
+                stable_id = (0, str(raw_id or ''))
+            return timestamp, stable_id
+
+        for rows in by_id.values():
+            rows.sort(key=modification_order_key, reverse=True)
 
         fields_b = [
             'question', 'question_type', 'answer', 'answer_type',
@@ -10204,58 +11115,142 @@ def export_kb_modifications_smart_merge():
         ]
         content_fields = tuple(fields_b) + ('product_name', 'products')
 
+        range_snapshot_events = {}
+        if range_snapshot:
+            # The first query chooses candidate KB IDs using every active list
+            # filter. Resolve the snapshot from the complete unarchived history
+            # for each candidate, bounded only by the requested time window.
+            for wiki_id in eligible_candidate_rows:
+                rows = by_id.get(wiki_id, [])
+                qualifying = []
+                for item in rows:
+                    event_time = _safe_parse_dt(item.get('modification_time'))
+                    event_timestamp = event_time.timestamp() if event_time else None
+                    if (
+                        event_timestamp is None
+                        or (start_timestamp is not None and event_timestamp < start_timestamp)
+                        or (end_timestamp is not None and event_timestamp > end_timestamp)
+                    ):
+                        continue
+                    op_name = str(item.get('change_type') or item.get('opera') or '').strip().lower()
+                    if op_name in ('create', 'insert', 'add', '新增', '增加') and not item.get('_smart_merge_excluded_new'):
+                        qualifying.append(item)
+                    elif op_name in ('delete', 'del', 'remove', 'rm', '删除'):
+                        qualifying.append(item)
+                    elif _smart_merge_has_exported_content_change(item):
+                        qualifying.append(item)
+                qualifying.sort(key=modification_order_key)
+                if qualifying:
+                    range_snapshot_events[wiki_id] = qualifying[-1]
+
         out_rows = []
+        export_errors = []
         for wid in ids:
             mods = by_id.get(wid, [])
+            scoped_mods = []
+            for item in mods:
+                event_time = _safe_parse_dt(item.get('modification_time'))
+                event_timestamp = event_time.timestamp() if event_time else None
+                if (
+                    event_timestamp is None
+                    or (start_timestamp is not None and event_timestamp < start_timestamp)
+                    or (end_timestamp is not None and event_timestamp > end_timestamp)
+                ):
+                    continue
+                scoped_mods.append(item)
             kb_base = kb_map.get(wid, {}) if isinstance(kb_map.get(wid, {}), dict) else {}
 
-            # The V1 row is the normal current-value source. Modification rows
-            # only select candidates and provide audit/source metadata. Delete
-            # events use their immutable pre-delete snapshot; create events
-            # below use their after snapshot when V1 has not materialized yet.
-            latest_mod = mods[0] if mods else {}
-            final_opera = latest_mod.get('change_type') or latest_mod.get('opera') or 'edit'
-            delete_mod = next((m for m in mods if str(m.get('change_type') or '').lower() in ('delete', 'del', 'remove')), None)
-            if delete_mod and not kb_base:
-                final_opera = delete_mod.get('change_type') or 'delete'
-                delete_snapshot = delete_mod.get('before') if isinstance(delete_mod.get('before'), dict) else {}
-                if not delete_snapshot or not str(delete_snapshot.get('question') or '').strip() or not str(delete_snapshot.get('answer') or '').strip():
-                    return jsonify({
-                        'success': False,
-                        'message': f'删除记录 {wid} 缺少完整删除前快照，已阻止导出。',
-                        'repair_required': True,
-                        'question_wiki_id': wid,
-                    }), 409
-                final_obj = {
-                    'question_wiki_id': wid,
-                    'products': _without_hidden_product_models(
-                        delete_snapshot.get('products') or delete_snapshot.get('product_name') or ''
-                    ),
-                }
+            if range_snapshot:
+                selected_event = range_snapshot_events.get(wid, {})
+                final_opera = selected_event.get('change_type') or selected_event.get('opera') or 'edit'
+                selected_op = str(final_opera or '').strip().lower()
+                if selected_op in ('delete', 'del', 'remove', 'rm', '删除'):
+                    content_source = selected_event.get('before') if isinstance(selected_event.get('before'), dict) else {}
+                    missing = [
+                        label for field, label in (('question', '问题'), ('answer', '答案'))
+                        if not str(content_source.get(field) or '').strip()
+                    ]
+                    if missing:
+                        export_errors.append({
+                            'question_wiki_id': wid,
+                            'reason': '删除前快照缺少' + '、'.join(missing),
+                        })
+                        continue
+                else:
+                    content_source = selected_event.get('after') if isinstance(selected_event.get('after'), dict) else {}
+                    snapshot_fields = selected_event.get('_after_snapshot_fields_present')
+                    if not isinstance(snapshot_fields, (list, tuple, set)):
+                        snapshot_fields = content_source.keys()
+                    snapshot_fields = set(snapshot_fields)
+                    missing_fields = [field for field in fields_b if field not in snapshot_fields]
+                    if not any(field in snapshot_fields for field in ('products', 'product_name')):
+                        missing_fields.append('products')
+                    if missing_fields:
+                        resolved = _resolve_kb_version_snapshot(
+                            selected_event.get('committed_version'), kb_base, mods, fields_b)
+                        if resolved is None:
+                            export_errors.append({
+                                'question_wiki_id': wid,
+                                'reason': '时间范围内最后一次修改的 after 快照不完整，且缺少可连续核实的版本记录（缺少：' + '、'.join(missing_fields) + '）',
+                            })
+                            continue
+                        content_source = resolved
+                    missing_core = [
+                        label for field, label in (('question', '问题'), ('answer', '答案'))
+                        if not str(content_source.get(field) or '').strip()
+                    ]
+                    if missing_core:
+                        export_errors.append({
+                            'question_wiki_id': wid,
+                            'reason': '时间范围内版本缺少' + '、'.join(missing_core),
+                        })
+                        continue
+                final_obj = {'question_wiki_id': wid, 'products': ''}
                 for f in fields_b:
-                    final_obj[f] = delete_snapshot.get(f)
+                    final_obj[f] = content_source.get(f)
+                final_obj['products'] = _without_hidden_product_models(
+                    content_source.get('product_name') or content_source.get('products') or ''
+                )
             else:
-                # The V1 row is authoritative when it has content.  If it has
-                # not materialized yet, replay the newest available full after
-                # snapshot; falling back specifically to the create snapshot can
-                # export stale content after a later edit.
-                content_source = kb_base
-                has_current_content = any(kb_base.get(field) not in (None, '', [], {}) for field in content_fields)
-                if not has_current_content:
-                    latest_snapshot = next(
-                        (
-                            m.get('after') for m in mods
-                            if isinstance(m.get('after'), dict)
-                            and any(m['after'].get(field) not in (None, '', [], {}) for field in content_fields)
-                        ),
-                        None,
+                # The V1 row is authoritative when it has content. Historical
+                # after snapshots are never used as a current-value fallback.
+                latest_mod = next((
+                    item for item in mods
+                    if (
+                        str(item.get('change_type') or item.get('opera') or '').strip().lower()
+                        in ('delete', 'del', 'remove', 'rm', '删除')
+                        or (
+                            str(item.get('change_type') or item.get('opera') or '').strip().lower()
+                            in ('create', 'insert', 'add', '新增', '增加')
+                            and not item.get('_smart_merge_excluded_new')
+                        )
+                        or _smart_merge_has_exported_content_change(item)
                     )
-                    if latest_snapshot is not None:
-                        content_source = latest_snapshot
-                final_obj = {
-                    'question_wiki_id': wid,
-                    'products': '',
-                }
+                ), {})
+                final_opera = latest_mod.get('change_type') or latest_mod.get('opera') or 'edit'
+                latest_is_delete = str(final_opera or '').strip().lower() in ('delete', 'del', 'remove', 'rm', '删除')
+                if latest_is_delete and not kb_base:
+                    content_source = latest_mod.get('before') if isinstance(latest_mod.get('before'), dict) else {}
+                    missing = [
+                        label for field, label in (('question', '问题'), ('answer', '答案'))
+                        if not str(content_source.get(field) or '').strip()
+                    ]
+                    if missing:
+                        export_errors.append({
+                            'question_wiki_id': wid,
+                            'reason': '删除前快照缺少' + '、'.join(missing),
+                        })
+                        continue
+                else:
+                    content_source = kb_base
+                    has_current_content = any(kb_base.get(field) not in (None, '', [], {}) for field in content_fields)
+                    if not has_current_content:
+                        export_errors.append({
+                            'question_wiki_id': wid,
+                            'reason': 'V1 当前没有可用内容，且没有完整的删除前快照',
+                        })
+                        continue
+                final_obj = {'question_wiki_id': wid, 'products': ''}
                 for f in fields_b:
                     final_obj[f] = content_source.get(f)
                 final_obj['products'] = _without_hidden_product_models(
@@ -10269,8 +11264,52 @@ def export_kb_modifications_smart_merge():
             else:
                 op_label = '修改'
 
+            created_in_scope = [
+                item for item in scoped_mods
+                if str(item.get('change_type') or item.get('opera') or '').strip().lower()
+                in ('create', 'insert', 'add', '新增', '增加')
+                and not item.get('_smart_merge_excluded_new')
+            ]
+            modified_after_create = False
+            if created_in_scope:
+                create_times = [
+                    parsed.timestamp() for parsed in
+                    (_safe_parse_dt(item.get('modification_time')) for item in created_in_scope)
+                    if parsed is not None
+                ]
+                for item in scoped_mods:
+                    op_name = str(item.get('change_type') or item.get('opera') or '').strip().lower()
+                    parsed = _safe_parse_dt(item.get('modification_time'))
+                    if (
+                        op_name not in ('create', 'insert', 'add', '新增', '增加', 'delete', 'del', 'remove', 'rm', '删除')
+                        and parsed is not None
+                        and any(parsed.timestamp() >= created_at for created_at in create_times)
+                        and _smart_merge_has_exported_content_change(item)
+                    ):
+                        modified_after_create = True
+                        break
+            if op_label == '修改' and modified_after_create:
+                first_create_time = min(
+                    (parsed.timestamp() for parsed in
+                     (_safe_parse_dt(item.get('modification_time')) for item in created_in_scope)
+                     if parsed is not None),
+                    default=None,
+                )
+                prior_delete_history = scoped_mods if range_snapshot else mods
+                prior_delete = any(
+                    str(item.get('change_type') or item.get('opera') or '').strip().lower()
+                    in ('delete', 'del', 'remove', 'rm', '删除')
+                    and _safe_parse_dt(item.get('modification_time')) is not None
+                    and first_create_time is not None
+                    and _safe_parse_dt(item.get('modification_time')).timestamp() < first_create_time
+                    for item in prior_delete_history
+                )
+                if not prior_delete:
+                    op_label = '增加'
+
             out_rows.append({
                 '操作': op_label,
+                '备注': '新增后修改' if op_label == '增加' and modified_after_create else '',
                 '问题编号': final_obj.get('question_wiki_id'),
                 '问题': final_obj.get('question'),
                 '问题类型': final_obj.get('question_type'),
@@ -10287,6 +11326,19 @@ def export_kb_modifications_smart_merge():
                 '跳转链接类型': str(final_obj.get('link_type') or '').strip(),
                 '跳转链接（url/key）': str(final_obj.get('link_url') or '').strip()
             })
+
+        if export_errors:
+            details = [
+                f"{item['question_wiki_id']}：{item['reason']}"
+                for item in export_errors
+            ]
+            return jsonify({
+                'success': False,
+                'message': '以下 KB 缺少可安全导出的内容，已停止整份导出：' + '；'.join(details),
+                'repair_required': True,
+                'question_wiki_ids': [item['question_wiki_id'] for item in export_errors],
+                'issues': export_errors,
+            }), 409
 
         df = pd.DataFrame(out_rows)
         output = io.BytesIO()
@@ -11529,8 +12581,11 @@ def evaluate_items():
     ids = data.get('ids', [])
     use_cache = data.get('use_cache', False)
     
-    if not ids:
+    if not isinstance(ids, list) or not ids:
         return jsonify({'success': False, 'message': 'No IDs provided'}), 400
+    ids = list(dict.fromkeys(str(value).strip() for value in ids if str(value or '').strip()))
+    if not ids:
+        return jsonify({'success': False, 'message': 'No valid IDs provided'}), 400
 
     client = get_supabase_client()
     config = load_scoring_config()
@@ -11554,6 +12609,15 @@ def evaluate_items():
                 mimetype='application/x-ndjson'
             )
         return jsonify({'success': False, 'message': msg}), 500
+
+    active_ids = _scoring_claim_ids(ids)
+    if active_ids:
+        return jsonify({
+            'success': False,
+            'code': 'scoring_already_active',
+            'ids': active_ids,
+            'message': f'以下知识已有评分任务运行中：{", ".join(active_ids)}',
+        }), 409
     
     def generate():
         try:
@@ -11722,6 +12786,8 @@ def evaluate_items():
         except Exception as e:
             print(f"Error in evaluate_items stream: {e}")
             yield json.dumps({'type': 'error', 'message': str(e)}) + "\n"
+        finally:
+            _scoring_release_ids(ids)
 
     if is_stream:
         return Response(stream_with_context(generate()), mimetype='application/x-ndjson')
@@ -12013,6 +13079,30 @@ def _delete_sqlite_governance_items(ids, months):
     db.session.flush()
     return count
 
+def _governance_restore_remote_rows(client, rows):
+    if not rows:
+        return True, ''
+    try:
+        for start in range(0, len(rows), 500):
+            response = client.upsert('kb_recall', rows[start:start + 500], on_conflict='kb_id,month')
+            if response is None or getattr(response, 'status_code', 500) >= 400:
+                raise RuntimeError(getattr(response, 'text', '') if response is not None else 'no response')
+        return True, ''
+    except Exception as exc:
+        return False, str(exc)
+
+def _governance_restore_remote_month(client, month, rows):
+    try:
+        response = client.delete('kb_recall', {'month': f'eq.{month}'})
+        if response is None or getattr(response, 'status_code', 500) >= 400:
+            raise RuntimeError(getattr(response, 'text', '') if response is not None else 'no response')
+        restored, error = _governance_restore_remote_rows(client, rows)
+        if not restored:
+            raise RuntimeError(error)
+        return True, ''
+    except Exception as exc:
+        return False, str(exc)
+
 @app.route('/api/governance/months', methods=['GET'])
 @login_required
 def get_governance_months():
@@ -12032,8 +13122,12 @@ def get_governance_data():
     start_month = request.args.get('month')
     end_month = request.args.get('end_month')
     
-    if not start_month:
-        return jsonify({'success': False, 'message': 'Start Month is required'}), 400
+    if not _quality_normalize_month(start_month):
+        return jsonify({'success': False, 'message': '起始月份必须使用 YYYY-MM 格式'}), 400
+    if end_month and not _quality_normalize_month(end_month):
+        return jsonify({'success': False, 'message': '结束月份必须使用 YYYY-MM 格式'}), 400
+    if end_month and end_month < start_month:
+        return jsonify({'success': False, 'message': '结束月份不能早于起始月份'}), 400
     
     try:
         remote_recalls = _load_remote_governance_recalls(start_month, end_month)
@@ -12136,9 +13230,9 @@ def get_governance_data():
                     tr = m_total['total_recall']
                     tv = m_total['total_valid']
                     
-                    recall_ratio = (recall_count / tr) if tr > 0 else 0
-                    valid_recall_ratio = (valid_recall_count / tv) if tv > 0 else 0
-                    valid_rate = (valid_recall_count / recall_count) if recall_count > 0 else 0
+                    recall_ratio = (recall_count / tr) if tr > 0 else None
+                    valid_recall_ratio = (valid_recall_count / tv) if tv > 0 else None
+                    valid_rate = (valid_recall_count / recall_count) if recall_count > 0 else None
                 
                 id_monthly_data[m] = {
                     'recall_count': recall_count,
@@ -12180,9 +13274,9 @@ def get_governance_data():
 @app.route('/api/governance/import', methods=['POST'])
 @login_required
 def import_governance_data_route():
-    month = request.form.get('month')
-    if not month:
-        return jsonify({'success': False, 'message': 'Month is required'}), 400
+    month = str(request.form.get('month') or '').strip()
+    if not _quality_normalize_month(month):
+        return jsonify({'success': False, 'message': '月份必须使用有效的 YYYY-MM 格式'}), 400
         
     file = request.files.get('file')
     if not file:
@@ -12211,19 +13305,21 @@ def import_governance_data_route():
         normed_cols = [(c, *_norm_col_name(c)) for c in df.columns]
 
         def _find_col(prefer_keys, skip=None):
-            for pk in prefer_keys:
-                for orig, low, key in normed_cols:
-                    if skip and skip(orig, low, key):
-                        continue
-                    if key == pk or low == pk:
-                        return orig
-            for pk in prefer_keys:
-                for orig, low, key in normed_cols:
-                    if skip and skip(orig, low, key):
-                        continue
-                    if pk and pk in key:
-                        return orig
-            return None
+            eligible = [
+                (orig, low, key) for orig, low, key in normed_cols
+                if not skip or not skip(orig, low, key)
+            ]
+            exact_matches = [
+                orig for orig, low, key in eligible
+                if key in prefer_keys or low in prefer_keys
+            ]
+            if exact_matches:
+                return exact_matches[0] if len(exact_matches) == 1 else None
+            partial_matches = [
+                orig for orig, _low, key in eligible
+                if any(len(preferred) > 2 and preferred in key for preferred in prefer_keys)
+            ]
+            return partial_matches[0] if len(partial_matches) == 1 else None
 
         id_col = _find_col(['questionwikiid', 'wikiid', '知识库id', 'kbid', 'id'])
         valid_col = _find_col(['validrecallcount', 'validrecall', '有效召回频数', '有效召回次数', '有效召回'])
@@ -12232,38 +13328,43 @@ def import_governance_data_route():
             skip=lambda _o, _l, k: ('有效召回' in k) or ('validrecall' in k)
         )
                 
+        missing_columns = []
         if not id_col:
-             return jsonify({'success': False, 'message': f'Missing ID column. Expected one of: {possible_id_cols}'}), 400
+            missing_columns.append('Wiki ID')
+        if not recall_col:
+            missing_columns.append('召回次数')
+        if not valid_col:
+            missing_columns.append('有效召回次数')
+        if missing_columns:
+            return jsonify({'success': False, 'message': f'缺少必要列：{", ".join(missing_columns)}'}), 400
              
         # 先完整解析并校验文件，再开始任何删除或写入，避免坏文件清空整个月份。
         # 同一 (kb_id, month) 出现多次时拒绝导入，不能静默采用最后一行。
         payload_by_key = {}
         duplicate_ids = set()
-        for _, row in df.iterrows():
-            kb_id = str(row[id_col]).strip()
-            if not kb_id or kb_id.lower() == 'nan':
+        for row_index, row in df.iterrows():
+            row_number = int(row_index) + 2
+            raw_id = row[id_col]
+            recall_raw = row[recall_col]
+            valid_raw = row[valid_col]
+            id_is_blank = pd.isna(raw_id) or not str(raw_id).strip()
+            row_has_data = any(pd.notna(value) and str(value).strip() for value in row.tolist())
+            if not row_has_data:
                 continue
-
+            if id_is_blank:
+                return jsonify({'success': False, 'message': f'第 {row_number} 行有数据但缺少 Wiki ID'}), 400
+            kb_id = _normalize_kb_import_id(raw_id)
+            if not kb_id:
+                return jsonify({'success': False, 'message': f'第 {row_number} 行 Wiki ID 无效'}), 400
             if (kb_id, month) in payload_by_key:
                 duplicate_ids.add(kb_id)
-                
-            recall_val = 0
-            if recall_col:
-                try:
-                    val = row[recall_col]
-                    if pd.notna(val):
-                        recall_val = int(val)
-                except:
-                    pass
-                    
-            valid_val = 0
-            if valid_col:
-                try:
-                    val = row[valid_col]
-                    if pd.notna(val):
-                        valid_val = int(val)
-                except:
-                    pass
+            try:
+                recall_val = _quality_parse_recall_count(recall_raw, row_number, '召回次数')
+                valid_val = _quality_parse_recall_count(valid_raw, row_number, '有效召回次数')
+            except ValueError as exc:
+                return jsonify({'success': False, 'message': str(exc)}), 400
+            if valid_val > recall_val:
+                return jsonify({'success': False, 'message': f'第 {row_number} 行有效召回次数不能大于召回次数'}), 400
             payload_by_key[(kb_id, month)] = {
                 'kb_id': kb_id,
                 'month': month,
@@ -12292,9 +13393,13 @@ def import_governance_data_route():
             print(f"[Governance] 主库连接失败，改用本地事务: {e}")
 
         if use_supabase:
+            local_deleted = 0
+            remote_before = None
             try:
-                # 治理读取会优先使用本地覆盖同键远端数据，因此先提交同一
-                # 份已校验载荷到本地；远端失败时不会继续显示旧月份快照。
+                remote_before = client.select_all(
+                    'kb_recall', filters={'month': f'eq.{month}'},
+                    order_by='kb_id', page_size=1000,
+                ) or []
                 local_deleted = _delete_sqlite_governance_month(month)
                 for item in payload_rows:
                     db.session.add(KBRecall(
@@ -12303,68 +13408,55 @@ def import_governance_data_route():
                         recall_count=item['recall_count'],
                         valid_recall_count=item['valid_recall_count'],
                     ))
-                db.session.commit()
+                db.session.flush()
 
-                # 先 upsert 并校验全部新键，再清理旧键。这样失败时不会留下“整月为空”。
-                existing_rows = client.select_all(
-                    'kb_recall',
-                    filters={'month': f'eq.{month}'},
-                    columns='kb_id,month',
-                    order_by='kb_id',
-                    page_size=1000,
-                ) or []
-                existing_ids = {
-                    str(item.get('kb_id') or '').strip()
-                    for item in existing_rows
-                    if isinstance(item, dict) and str(item.get('kb_id') or '').strip()
-                }
                 for i in range(0, len(payload_rows), 500):
                     chunk = payload_rows[i:i + 500]
-                    resp = client.upsert('kb_recall', chunk, on_conflict='kb_id,month')
-                    if resp is None or getattr(resp, 'status_code', 500) >= 400:
+                    response = client.upsert('kb_recall', chunk, on_conflict='kb_id,month')
+                    if response is None or getattr(response, 'status_code', 500) >= 400:
                         raise RuntimeError(
-                            f'主库导入失败（批次起点 {i}）: '
-                            f'{getattr(resp, "text", "no response")}'
+                            f'主库导入失败（批次起点 {i}）：'
+                            f'{getattr(response, "text", "no response") if response is not None else "no response"}'
                         )
 
-                after_rows = client.select_all(
-                    'kb_recall',
-                    filters={'month': f'eq.{month}'},
-                    columns='kb_id,month',
-                    order_by='kb_id',
-                    page_size=1000,
-                ) or []
-                after_ids = {
-                    str(item.get('kb_id') or '').strip()
-                    for item in after_rows
-                    if isinstance(item, dict) and str(item.get('kb_id') or '').strip()
+                expected = {
+                    str(row['kb_id']).strip(): (int(row['recall_count']), int(row['valid_recall_count']))
+                    for row in payload_rows
                 }
-                expected_ids = {str(item['kb_id']).strip() for item in payload_rows}
-                missing_ids = sorted(expected_ids - after_ids)
-                if missing_ids:
-                    raise RuntimeError(f'主库导入校验失败，缺少 {len(missing_ids)} 个 Wiki ID')
+                remote_after = client.select_all(
+                    'kb_recall', filters={'month': f'eq.{month}'},
+                    order_by='kb_id', page_size=1000,
+                ) or []
+                actual = {
+                    str(row.get('kb_id') or '').strip(): (
+                        int(row.get('recall_count') or 0),
+                        int(row.get('valid_recall_count') or 0),
+                    )
+                    for row in remote_after if isinstance(row, dict) and str(row.get('kb_id') or '').strip()
+                }
+                if actual != expected:
+                    raise RuntimeError('主库整月替换校验失败，记录编号或次数与上传文件不一致')
 
-                stale_ids = sorted(existing_ids - expected_ids)
-                for i in range(0, len(stale_ids), 100):
-                    stale_chunk = stale_ids[i:i + 100]
-                    resp = client.delete('kb_recall', {
-                        'month': f'eq.{month}',
-                        'kb_id': _postgrest_in_str(stale_chunk),
-                    })
-                    if resp is None or getattr(resp, 'status_code', 500) >= 400:
-                        raise RuntimeError(
-                            f'主库旧数据清理失败: {getattr(resp, "text", "no response")}'
-                        )
                 db.session.commit()
-                return jsonify({'success': True, 'count': count, 'remote_deleted': len(stale_ids)})
-            except Exception as e:
-                # 远端可能已完成部分 upsert；不要误回退到旧本地数据，避免双落点产生不一致。
-                traceback.print_exc()
+                return jsonify({
+                    'success': True,
+                    'count': count,
+                    'remote_deleted': len({str(row.get('kb_id') or '').strip() for row in remote_before} - set(expected)),
+                })
+            except Exception as exc:
+                db.session.rollback()
+                if remote_before is None:
+                    restored, restore_error = True, ''
+                else:
+                    restored, restore_error = _governance_restore_remote_month(client, month, remote_before)
+                message = f'整月替换失败，原数据恢复结果：{"成功" if restored else "失败"}。原因：{exc}'
+                if not restored:
+                    message += f'；主库补偿恢复失败：{restore_error}'
                 return jsonify({
                     'success': False,
-                    'message': f'主库导入未完成，本地已保存本次导入：{e}',
-                    'local_committed': True,
-                    'remote_committed': False,
+                    'message': message,
+                    'local_restored': True,
+                    'remote_restored': restored,
                 }), 502
 
         if not use_supabase:
@@ -12389,47 +13481,48 @@ def import_governance_data_route():
 @app.route('/api/governance/delete', methods=['POST'])
 @login_required
 def delete_governance_data_route():
-    data = request.json
-    month = data.get('month')
-    if not month:
-        return jsonify({'success': False, 'message': 'Month is required'}), 400
-        
-    try:
-        remote_attempted = False
-        remote_ok = False
-        remote_error = ''
-        try:
-            client = get_supabase_client()
-            if client:
-                remote_attempted = True
-                resp = client.delete('kb_recall', {'month': f"eq.{month}"})
-                if resp and getattr(resp, 'status_code', 500) < 400:
-                    remote_ok = True
-                else:
-                    remote_error = getattr(resp, 'text', '') if resp is not None else 'no response'
-                    print(f"[Governance] 主库删除月份失败: {remote_error}")
-        except Exception as e:
-            remote_error = str(e)
-            print(f"[Governance] 主库删除月份失败: {e}")
+    data = request.get_json(silent=True) or {}
+    month = str(data.get('month') or '').strip()
+    if not _quality_normalize_month(month):
+        return jsonify({'success': False, 'message': '月份必须使用有效的 YYYY-MM 格式'}), 400
 
+    client = get_supabase_client()
+    remote_rows = []
+    if client:
+        try:
+            remote_rows = client.select_all(
+                'kb_recall', filters={'month': f'eq.{month}'},
+                columns='kb_id,month,recall_count,valid_recall_count',
+                order_by='kb_id', page_size=1000,
+            ) or []
+            response = client.delete('kb_recall', {'month': f'eq.{month}'})
+            if response is None or getattr(response, 'status_code', 500) >= 400:
+                restored, restore_error = _governance_restore_remote_rows(client, remote_rows)
+                message = f"主库删除失败，已尝试恢复删除前数据：{getattr(response, 'text', '') if response is not None else 'no response'}"
+                if not restored:
+                    message += f'；主库恢复失败：{restore_error}'
+                return jsonify({'success': False, 'message': message, 'remote_restored': restored}), 502
+        except Exception as exc:
+            return jsonify({'success': False, 'message': f'主库读取或删除失败，本地数据未修改：{exc}'}), 502
+
+    try:
         count = _delete_sqlite_governance_month(month)
         db.session.commit()
-        if remote_attempted and not remote_ok:
-            return jsonify({
-                'success': False,
-                'message': f'主库删除失败，本地已删除 {count} 条。{remote_error}',
-                'deleted': count,
-                'remote_deleted': False
-            }), 502
-        return jsonify({
-            'success': True,
-            'deleted': None if remote_ok else count,
-            'local_deleted': count,
-            'remote_deleted': remote_ok if remote_attempted else None
-        })
-    except Exception as e:
+    except Exception as exc:
         db.session.rollback()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        if client:
+            restored, restore_error = _governance_restore_remote_rows(client, remote_rows)
+            message = f'本地删除失败：{exc}'
+            if not restored:
+                message += f'；主库补偿恢复失败：{restore_error}'
+            return jsonify({'success': False, 'message': message, 'remote_restored': restored}), 502
+        return jsonify({'success': False, 'message': str(exc)}), 500
+    return jsonify({
+        'success': True,
+        'deleted': None if client else count,
+        'local_deleted': count,
+        'remote_deleted': True if client else None,
+    })
 
 @app.route('/api/governance/export', methods=['POST'])
 @login_required
@@ -12444,6 +13537,8 @@ def export_governance_filtered_route():
         if not isinstance(months, list):
             months = []
 
+        if not rows:
+            return jsonify({'success': False, 'message': '当前筛选结果为空，无法导出'}), 400
         normalized_months = [str(m).strip() for m in months if str(m).strip()]
         if not normalized_months:
             month_set = set()
@@ -12553,56 +13648,53 @@ def export_governance_filtered_route():
 @app.route('/api/governance/delete_items', methods=['POST'])
 @login_required
 def delete_governance_items_route():
-    data = request.json
-    ids = data.get('ids')
-    months = data.get('months')
-    
-    if not ids or not isinstance(ids, list):
+    data = request.get_json(silent=True) or {}
+    ids = list(dict.fromkeys(str(value).strip() for value in data.get('ids', []) if str(value).strip()))
+    months = list(dict.fromkeys(str(value).strip() for value in data.get('months', []) if str(value).strip()))
+    if not ids:
         return jsonify({'success': False, 'message': 'IDs list is required'}), 400
-    
-    if not months or not isinstance(months, list):
-        return jsonify({'success': False, 'message': 'Months list is required'}), 400
-        
-    try:
-        remote_attempted = False
-        remote_ok = False
-        remote_error = ''
-        try:
-            client = get_supabase_client()
-            if client:
-                ids_in = _postgrest_in_str(ids)
-                months_in = _postgrest_in_str(months)
-                if not ids_in or not months_in:
-                    return jsonify({'success': True, 'deleted': 0})
-                remote_attempted = True
-                resp = client.delete('kb_recall', {'kb_id': ids_in, 'month': months_in})
-                if resp and getattr(resp, 'status_code', 500) < 400:
-                    remote_ok = True
-                else:
-                    remote_error = getattr(resp, 'text', '') if resp is not None else 'no response'
-                    print(f"[Governance] 主库删除条目失败: {remote_error}")
-        except Exception as e:
-            remote_error = str(e)
-            print(f"[Governance] 主库删除条目失败: {e}")
+    if not months or any(not _quality_normalize_month(value) for value in months):
+        return jsonify({'success': False, 'message': 'Months list must contain valid YYYY-MM values'}), 400
 
+    ids_in = _postgrest_in_str(ids)
+    months_in = _postgrest_in_str(months)
+    client = get_supabase_client()
+    remote_rows = []
+    if client:
+        try:
+            remote_rows = client.select_all(
+                'kb_recall', filters={'kb_id': ids_in, 'month': months_in},
+                columns='kb_id,month,recall_count,valid_recall_count',
+                order_by='month', page_size=1000,
+            ) or []
+            response = client.delete('kb_recall', {'kb_id': ids_in, 'month': months_in})
+            if response is None or getattr(response, 'status_code', 500) >= 400:
+                restored, restore_error = _governance_restore_remote_rows(client, remote_rows)
+                message = f"主库删除失败，已尝试恢复删除前数据：{getattr(response, 'text', '') if response is not None else 'no response'}"
+                if not restored:
+                    message += f'；主库恢复失败：{restore_error}'
+                return jsonify({'success': False, 'message': message, 'remote_restored': restored}), 502
+        except Exception as exc:
+            return jsonify({'success': False, 'message': f'主库读取或删除失败，本地数据未修改：{exc}'}), 502
+
+    try:
         count = _delete_sqlite_governance_items(ids, months)
         db.session.commit()
-        if remote_attempted and not remote_ok:
-            return jsonify({
-                'success': False,
-                'message': f'主库删除失败，本地已删除 {count} 条。{remote_error}',
-                'deleted': count,
-                'remote_deleted': False
-            }), 502
-        return jsonify({
-            'success': True,
-            'deleted': None if remote_ok else count,
-            'local_deleted': count,
-            'remote_deleted': remote_ok if remote_attempted else None
-        })
-    except Exception as e:
+    except Exception as exc:
         db.session.rollback()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        if client:
+            restored, restore_error = _governance_restore_remote_rows(client, remote_rows)
+            message = f'本地删除失败：{exc}'
+            if not restored:
+                message += f'；主库补偿恢复失败：{restore_error}'
+            return jsonify({'success': False, 'message': message, 'remote_restored': restored}), 502
+        return jsonify({'success': False, 'message': str(exc)}), 500
+    return jsonify({
+        'success': True,
+        'deleted': None if client else count,
+        'local_deleted': count,
+        'remote_deleted': True if client else None,
+    })
 
 # Quality Control Center APIs
 QUALITY_SOURCE_LABELS = {
@@ -12889,7 +13981,25 @@ def _quality_parse_float(value):
 
 def _quality_normalize_month(value):
     month = str(value or '').strip()
-    return month if re.match(r'^\d{4}-\d{2}$', month) else ''
+    match = re.fullmatch(r'(\d{4})-(\d{2})', month)
+    if not match or not 1 <= int(match.group(2)) <= 12:
+        return ''
+    return month
+
+
+def _quality_parse_recall_count(value, row_number, field_name):
+    try:
+        if value is None or pd.isna(value) or str(value).strip() == '':
+            return 0
+    except (TypeError, ValueError):
+        pass
+    try:
+        number = float(str(value).replace(',', '').strip())
+    except (TypeError, ValueError):
+        raise ValueError(f'第 {row_number} 行“{field_name}”不是有效次数')
+    if not math.isfinite(number) or number < 0 or not number.is_integer():
+        raise ValueError(f'第 {row_number} 行“{field_name}”必须是非负整数')
+    return int(number)
 
 def _quality_month_sequence(start_month, end_month=None):
     start = _quality_normalize_month(start_month)
@@ -12897,7 +14007,7 @@ def _quality_month_sequence(start_month, end_month=None):
     if not start:
         return []
     if start > end:
-        start, end = end, start
+        return []
     try:
         year, month = [int(x) for x in start.split('-')]
         end_year, end_month_num = [int(x) for x in end.split('-')]
@@ -12927,8 +14037,6 @@ def _quality_get_governance_rule_range(rule):
         or rule.get('dashboard_end_month')
         or rule.get('month_end')
     )
-    if start and end and start > end:
-        start, end = end, start
     return start, end
 
 def _quality_apply_governance_range_override(rule, payload):
@@ -12937,8 +14045,6 @@ def _quality_apply_governance_range_override(rule, payload):
     if 'governance_month_start' in payload or 'governance_month_end' in payload:
         start = _quality_normalize_month(payload.get('governance_month_start'))
         end = _quality_normalize_month(payload.get('governance_month_end'))
-        if start and end and start > end:
-            start, end = end, start
         if start:
             rule['governance_month_start'] = start
         else:
@@ -13292,6 +14398,8 @@ def _quality_load_governance_raw_candidates(rule, field_mapping=None):
     mapping = _quality_field_mapping_for_source(field_mapping or {}, 'governance')
     rows_by_key = {}
     start_month, end_month = _quality_get_governance_rule_range(rule)
+    if start_month and end_month and end_month < start_month:
+        return []
     try:
         client = get_supabase_client()
         if client:
@@ -13405,9 +14513,9 @@ def _quality_load_governance_raw_candidates(rule, field_mapping=None):
                 'analysis': score_details.get('analysis') or '',
                 'suggestion': score_details.get('suggestion') or '',
                 'remarks': score_details.get('remarks') or '',
-                'valid_rate': (valid / recall) if recall else 0,
-                'recall_ratio': (recall / month_total_recall) if month_total_recall else 0,
-                'valid_recall_ratio': (valid / month_total_valid) if month_total_valid else 0,
+                'valid_rate': (valid / recall) if recall else None,
+                'recall_ratio': (recall / month_total_recall) if month_total_recall else None,
+                'valid_recall_ratio': (valid / month_total_valid) if month_total_valid else None,
             })
             rows.append(row)
             monthly_data[month] = {
@@ -13452,10 +14560,10 @@ def _quality_load_governance_raw_candidates(rule, field_mapping=None):
             'monthly_data': monthly_data,
             'recall_count': total_recall,
             'valid_recall_count': total_valid,
-            'valid_rate': (total_valid / total_recall) if total_recall else 0,
+            'valid_rate': (total_valid / total_recall) if total_recall else None,
             'avg_recall_count': total_recall / row_count,
             'avg_valid_recall_count': total_valid / row_count,
-            'avg_valid_rate': (total_valid / total_recall) if total_recall else 0,
+            'avg_valid_rate': (total_valid / total_recall) if total_recall else None,
             'total_weight': total_weight,
             'weighted_avg_recall': (total_recall / total_weight) if total_weight else None,
             'weighted_avg_valid_recall': (total_valid / total_weight) if total_weight else None,
@@ -13778,6 +14886,9 @@ def quality_scan_pool_route(pool_id):
     try:
         payload = request.get_json(silent=True) or {}
         rule = _quality_apply_governance_range_override(_quality_json_loads(pool.rule_config_json, {}), payload)
+        range_start, range_end = _quality_get_governance_rule_range(rule)
+        if range_start and range_end and range_end < range_start:
+            return jsonify({'success': False, 'message': '治理周期结束月份不能早于起始月份'}), 400
         sources = _quality_normalize_sources(_quality_json_loads(pool.sources_json, []))
         field_mapping = _quality_json_loads(pool.field_mapping_json, {})
         candidates = []
@@ -14630,6 +15741,7 @@ class LocalPostgreSQLClient:
         初始化本地 PostgreSQL 客户端
         :param config: 包含 host, port, database, user, password 的字典
         """
+        validate_local_database(config)
         self.config = config
         self.connection = None
         self._defer_commit = False
@@ -14787,6 +15899,8 @@ class LocalPostgreSQLClient:
                 self.connection.autocommit = False
                 print(f"✅ 成功连接到本地 PostgreSQL: {self.database}@{self.host}:{self.port}")
             except Exception as e:
+                if production_enabled():
+                    raise RuntimeError('Production PostgreSQL connection failed. Check the protected local configuration') from None
                 print(f"❌ 连接本地数据库失败: {e}")
                 raise
     
@@ -15570,6 +16684,8 @@ def is_supabase_button_sync_enabled():
         return False
 
 def get_supabase_client():
+    if production_enabled():
+        return LocalPostgreSQLClient(read_local_database(_get_config_path(CONFIG_FILE)))
     config_file = _get_config_path(CONFIG_FILE)
     config = {}
     if os.path.exists(config_file):
@@ -16860,6 +17976,104 @@ def _apply_kb_import_system_fields(record):
     return normalized
 
 
+def _clean_kb_import_record(record):
+    """Apply the shared value cleanup used by import and duplicate preview."""
+    normalized = dict(record or {})
+    json_cols = ('similar_questions', 'error_list', 'keyword_list', 'image_urls', 'video_urls', 'file_urls')
+
+    def clean_nan(value):
+        if isinstance(value, float) and (pd.isna(value) or value in (float('inf'), float('-inf'))):
+            return None
+        if isinstance(value, dict):
+            return {key: clean_nan(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean_nan(item) for item in value]
+        return value
+
+    for field in ('product_name', 'product_category_name'):
+        value = normalized.get(field)
+        if isinstance(value, str):
+            value = re.sub(r',\s+', ',', value.strip())
+            normalized[field] = None if value.lower() in ('', 'nan', 'null', 'none') else value
+
+    product_name = str(normalized.get('product_name') or '').strip()
+    if product_name:
+        valid_map, valid_set = get_all_valid_models()
+        valid_models, invalid_models = validate_product_string(product_name, valid_map, valid_set)
+        if not invalid_models:
+            normalized['product_name'] = ','.join(sorted(valid_models))
+    if category_is_blank(normalized.get('product_category_name')) and normalized.get('product_name'):
+        try:
+            resolver = ProductCategoryResolver(parse_product_catalog())
+            category = resolver.resolve(normalized.get('product_name'))
+            if category:
+                normalized['product_category_name'] = category
+        except Exception as exc:
+            print(f'WARN: import preview product category resolution failed: {exc}')
+
+    if 'answer_type' in normalized:
+        value = normalized.get('answer_type')
+        if isinstance(value, str):
+            value = value.strip()
+            normalized['answer_type'] = None if value.lower() in ('', 'nan', 'null', 'none') else {
+                'text': '文本', 'image': '图片', 'video': '视频'
+            }.get(value.lower(), value)
+
+    for field in json_cols:
+        if field not in normalized:
+            continue
+        value = clean_nan(normalized[field])
+        if isinstance(value, str):
+            raw = value.strip()
+            if raw.lower() in ('', 'nan', 'null', 'none'):
+                value = None
+            else:
+                try:
+                    parsed = json.loads(raw)
+                except (TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, (list, dict)):
+                    value = parsed
+                else:
+                    unwrapped = raw.replace('[', '').replace(']', '').replace('"', '').replace("'", '')
+                    value = _split_text_list_value(
+                        unwrapped,
+                        is_url_list=field in ('image_urls', 'video_urls', 'file_urls'),
+                    )
+        if isinstance(value, list):
+            value = [str(item).strip() for item in value if item is not None and str(item).strip() and str(item).strip().lower() != 'null']
+        if value == [] or value == {}:
+            value = None
+        normalized[field] = value
+
+    if 'if_bm25' in normalized:
+        value = normalized.get('if_bm25')
+        if isinstance(value, bool):
+            normalized['if_bm25'] = value
+        else:
+            normalized['if_bm25'] = str(value or '').strip().lower() in ('1', 'true', 'yes', 'y', '是')
+    else:
+        normalized['if_bm25'] = False
+
+    for field in ('link_url', 'link_type'):
+        if field in normalized:
+            value = normalized[field]
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                normalized[field] = None
+            else:
+                value = str(value).strip()
+                normalized[field] = None if value.lower() in ('', 'nan', 'null', 'none') else value
+    if normalized.get('link_url') and not normalized.get('link_type'):
+        normalized['link_type'] = '外部链接'
+
+    if isinstance(normalized.get('update_time'), datetime):
+        normalized['update_time'] = normalized['update_time'].isoformat()
+    elif 'update_time' in normalized and _is_blank_cell_value(normalized['update_time']):
+        normalized.pop('update_time', None)
+
+    return clean_nan(normalized)
+
+
 _KB_MAIL_ALLOWED_EXTENSIONS = {'.xlsx', '.xls', '.csv'}
 _KB_MAIL_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 _KB_MAIL_CACHE_TTL_SECONDS = 10 * 60
@@ -17595,6 +18809,7 @@ def kb_import():
                 ]
                 cleaned_record = {k: cleaned_record.get(k) for k in allow if k in cleaned_record}
                 cleaned_record = _apply_kb_import_system_fields(cleaned_record)
+                cleaned_record = _clean_kb_import_record(cleaned_record)
             
             # Remove question_wiki_id if it is None/Empty to allow auto-increment (if supported)
             # or avoid sending null for PK
@@ -17712,6 +18927,11 @@ def kb_import():
                 except Exception:
                     return jsonify({'success': False, 'message': 'expected_incoming_count 必须为数字'}), 400
 
+        v1_backup_rows = []
+        score_backup_rows = []
+        v1_backup_path = None
+        score_backup_path = None
+
         # Capture the authoritative pre-import business state only after all user
         # confirmations passed, so cancelled imports never create a sync event.
         import_transaction_started = False
@@ -17719,6 +18939,50 @@ def kb_import():
             client.begin_deferred_transaction()
             import_transaction_started = True
         before_sync_rows = _read_v1_sync_rows(client)
+        overwrite_restore_attempted = False
+        overwrite_backups_ready = False
+
+        def restore_overwrite_state():
+            nonlocal import_transaction_started, overwrite_restore_attempted
+            overwrite_restore_attempted = True
+            if isinstance(client, LocalPostgreSQLClient) and import_transaction_started:
+                try:
+                    client.rollback_deferred_transaction()
+                    import_transaction_started = False
+                    return {
+                        'v1_restore': {'success': True, 'message': '本地事务已回滚，V1 恢复到导入前状态。'},
+                        'score_restore': {'success': True, 'message': '本地事务已回滚，评分缓存恢复到导入前状态。'},
+                    }
+                except Exception as restore_exc:
+                    return {
+                        'v1_restore': {'success': False, 'message': str(restore_exc)},
+                        'score_restore': {'success': False, 'message': str(restore_exc)},
+                    }
+            if not overwrite_backups_ready:
+                return {
+                    'v1_restore': {'success': True, 'message': '清空尚未开始，V1 保持原状。'},
+                    'score_restore': {'success': True, 'message': '清空尚未开始，评分缓存保持原状。'},
+                }
+            return {
+                'v1_restore': _restore_table_rows(
+                    client, 'knowledge_base_v1', v1_backup_rows, conflict_col='question_wiki_id'
+                ),
+                'score_restore': _restore_table_rows(
+                    client, 'kb_scores', score_backup_rows, conflict_col='id'
+                ),
+            }
+
+        def overwrite_failure(message, status=500):
+            restore_info = restore_overwrite_state()
+            restore_ok = all(item.get('success') for item in restore_info.values())
+            restore_summary = '导入前数据已恢复。' if restore_ok else '恢复未能全部完成，请立即核对恢复结果。'
+            return jsonify({
+                'success': False,
+                'message': f'{message} {restore_summary}',
+                'restore': restore_info,
+                'v1_backup_path': v1_backup_path,
+                'score_backup_path': score_backup_path,
+            }), status
 
         # Mode 2: Overwrite (Clear all data first)
         if mode == 'overwrite':
@@ -17735,10 +18999,21 @@ def kb_import():
                     'action': 'overwrite_import_pre_clear',
                     'incoming_count': len(processed_records)
                 })
+                overwrite_backups_ready = True
             except Exception as _e:
+                if import_transaction_started:
+                    try:
+                        client.rollback_deferred_transaction()
+                        import_transaction_started = False
+                    except Exception:
+                        pass
                 return jsonify({
                     'success': False,
-                    'message': f'全量覆盖前本地备份失败：{str(_e)}。V1 未清空，请检查数据库与磁盘权限后重试。'
+                    'message': f'全量覆盖前本地备份失败：{str(_e)}。清空尚未开始，原数据未改动；请检查数据库与磁盘权限后重试。',
+                    'restore': {
+                        'v1_restore': {'success': True, 'message': '清空尚未开始，V1 保持原状。'},
+                        'score_restore': {'success': True, 'message': '清空尚未开始，评分缓存保持原状。'},
+                    },
                 }), 500
             # 1. Fetch all IDs first to ensure complete deletion
             # This avoids issues with implicit delete limits or partial content
@@ -17796,7 +19071,7 @@ def kb_import():
                      import time
                      time.sleep(0.1)
             else:
-                 return jsonify({'success': False, 'message': f"无法清空评分表 (kb_scores)，请重试或联系管理员。"}), 500
+                 return overwrite_failure('无法清空评分表 (kb_scores)，请重试或联系管理员。')
             
             # 2. Clear main table (knowledge_base_v1)
             print("DEBUG: Clearing main table 'knowledge_base_v1'...")
@@ -17823,7 +19098,7 @@ def kb_import():
                 # Fetch IDs to check if data remains
                 resp = client.select('knowledge_base_v1', page=1, page_size=delete_batch_size, columns='question_wiki_id')
                 if resp.status_code not in (200, 206):
-                     return jsonify({'success': False, 'message': f"Failed to fetch IDs for deletion: {resp.text}"}), 500
+                     return overwrite_failure(f"清理 V1 时读取待删除编号失败：{resp.text}")
                 
                 batch_data = resp.json()
                 batch_ids = [item.get('question_wiki_id') for item in batch_data]
@@ -17874,7 +19149,7 @@ def kb_import():
                              pass
                  
                  if total_remaining > 0:
-                    return jsonify({'success': False, 'message': f"无法彻底清空知识库主表 (knowledge_base_v1)，仍有 {total_remaining} 条数据。请重试。"}), 500
+                    return overwrite_failure(f"无法彻底清空知识库主表 (knowledge_base_v1)，仍有 {total_remaining} 条数据。请重试。")
 
 
 
@@ -17903,13 +19178,14 @@ def kb_import():
                 skipped_this_batch = [id for id in batch_ids_list if id in existing_ids]
                 batch_to_insert = [r for r in batch if str(r.get('question_wiki_id')) not in existing_ids]
                 stats['skipped'] += len(skipped_this_batch)
+                details['skipped_ids'].extend(skipped_this_batch)
                 if not batch_to_insert:
                     continue
                 resp = client.insert('knowledge_base_v1', batch_to_insert)
                 if resp.status_code < 400:
                     stats['added'] += len(batch_to_insert)
+                    total_inserted += len(batch_to_insert)
                     details['added_ids'].extend([str(r.get('question_wiki_id')) for r in batch_to_insert if r.get('question_wiki_id')])
-                    details['skipped_ids'].extend(skipped_this_batch)
             elif mode == 'overwrite':
                 resp = client.insert('knowledge_base_v1', batch)
             else:
@@ -17930,23 +19206,36 @@ def kb_import():
                     err_detail = resp.text
                 errors.append(f"Batch {i//batch_size}: {err_detail}")
             else:
-                total_inserted += len(batch)
+                if mode != 'append':
+                    total_inserted += len(batch)
 
         # After all writes, force all affected IDs' review_status to 'unadjusted'
         # 业务期望：无论增量/批量新增/全量覆盖，只要被本次导入触达的 ID，修订状态一律重置为“未调整”
-        affected_ids = sorted(list(dict.fromkeys(file_ids_all)))
+        # Only reset revision state for rows that this import actually wrote.
+        # In append mode, IDs skipped because they already exist are untouched.
+        affected_ids = sorted(set(
+            str(wiki_id).strip()
+            for key in ('added_ids', 'updated_ids')
+            for wiki_id in details.get(key, [])
+            if str(wiki_id or '').strip()
+        ))
         if affected_ids:
             for i in range(0, len(affected_ids), 100):
                 batch_ids = affected_ids[i:i+100]
                 id_filter = _postgrest_in_str(batch_ids)
                 try:
-                    _ = client.update(
+                    status_response = client.update(
                         'knowledge_base_v1',
                         {'review_status': 'unadjusted'},
                         {'question_wiki_id': id_filter}
                     )
+                    if status_response is None or getattr(status_response, 'status_code', 500) >= 400:
+                        errors.append(
+                            f"重置实际写入记录的修订状态失败（批次 {i // 100 + 1}）："
+                            f"{getattr(status_response, 'text', '') or '数据库未确认写入'}"
+                        )
                 except Exception as _e:
-                    print(f"WARN: failed to reset review_status for ids batch {i//100}: {_e}")
+                    errors.append(f"重置实际写入记录的修订状态失败（批次 {i // 100 + 1}）：{_e}")
 
         if errors:
             error_summary = "; ".join([str(e)[:200] for e in errors[:3]])
@@ -17954,15 +19243,18 @@ def kb_import():
                 error_summary += "..."
             restore_info = {}
             if mode == 'overwrite':
-                restore_info['v1_restore'] = _restore_table_rows(
-                    client, 'knowledge_base_v1', v1_backup_rows, conflict_col='question_wiki_id'
-                )
-                restore_info['score_restore'] = _restore_table_rows(client, 'kb_scores', score_backup_rows, conflict_col='id')
-            if import_transaction_started:
+                restore_info = restore_overwrite_state()
+                restored = all(item.get('success') for item in restore_info.values())
+                restore_summary = '导入前 V1 和评分缓存已恢复。' if restored else '导入前 V1 或评分缓存恢复失败，请核对返回的恢复结果。'
+            elif import_transaction_started:
                 client.rollback_deferred_transaction()
+                import_transaction_started = False
+                restore_summary = '本次本地事务已回滚。'
+            else:
+                restore_summary = ''
             return jsonify({
                 'success': False,
-                'message': f"Import failed/partial. Errors: {error_summary}",
+                'message': f"Import failed/partial. Errors: {error_summary} {restore_summary}".strip(),
                 'errors': errors,
                 'count': total_inserted,
                 'stats': stats,
@@ -17975,18 +19267,34 @@ def kb_import():
         if delete_missing_ids:
             delete_missing_result = _delete_kb_items_physical(client, delete_missing_ids)
             if not delete_missing_result.get('success'):
-                if import_transaction_started:
+                restore_info = {}
+                if mode == 'overwrite':
+                    restore_info = restore_overwrite_state()
+                    restored = all(item.get('success') for item in restore_info.values())
+                    restore_summary = '导入前 V1 和评分缓存已恢复。' if restored else '导入前 V1 或评分缓存恢复失败，请核对返回的恢复结果。'
+                elif import_transaction_started:
                     client.rollback_deferred_transaction()
+                    import_transaction_started = False
+                    restore_summary = '本次本地事务已回滚。'
+                else:
+                    restore_summary = ''
                 return jsonify({
                     'success': False,
-                    'message': delete_missing_result.get('message') or '导入已执行，但物理删除缺失 ID 失败。',
+                    'message': f"{delete_missing_result.get('message') or '导入已执行，但物理删除缺失 ID 失败。'} {restore_summary}".strip(),
                     'count': total_inserted,
                     'stats': stats,
                     'details': details,
-                    'delete_missing': delete_missing_result
+                    'delete_missing': delete_missing_result,
+                    'restore': restore_info,
+                    'v1_backup_path': v1_backup_path,
+                    'score_backup_path': score_backup_path,
                 }), 500
             stats['deleted'] = delete_missing_result.get('count', 0)
             details['deleted_ids'] = delete_missing_result.get('ids', [])
+
+        if import_transaction_started:
+            client.commit_deferred_transaction()
+            import_transaction_started = False
 
         out = {'success': True, 'count': total_inserted, 'stats': stats, 'mode': mode, 'details': details}
         try:
@@ -18006,18 +19314,27 @@ def kb_import():
             out['score_backup_path'] = score_backup_path
         if delete_missing_result is not None:
             out['delete_missing'] = delete_missing_result
-        if import_transaction_started:
-            client.commit_deferred_transaction()
         return jsonify(out)
 
     except Exception as e:
         traceback.print_exc()
-        if 'import_transaction_started' in locals() and import_transaction_started:
+        restore_info = {}
+        if mode == 'overwrite' and 'restore_overwrite_state' in locals() and not overwrite_restore_attempted:
+            restore_info = restore_overwrite_state()
+        elif 'import_transaction_started' in locals() and import_transaction_started:
             try:
                 client.rollback_deferred_transaction()
+                import_transaction_started = False
             except Exception:
                 pass
-        return jsonify({'success': False, 'message': str(e)}), 500
+        response = {'success': False, 'message': str(e)}
+        if restore_info:
+            response['restore'] = restore_info
+            if not all(item.get('success') for item in restore_info.values()):
+                response['message'] += ' 全量覆盖恢复未能全部完成，请立即核对恢复结果。'
+            else:
+                response['message'] += ' 导入前数据已恢复。'
+        return jsonify(response), 500
 
 @app.route('/api/kb/import/preview', methods=['POST'])
 @login_required
@@ -18175,6 +19492,7 @@ def kb_check_duplicates():
         records = df.to_dict(orient='records')
         
         for record in records:
+            record = _clean_kb_import_record(record)
             if 'question_wiki_id' not in record or not _normalize_kb_import_id(record['question_wiki_id']):
                 continue
                 
@@ -18517,7 +19835,13 @@ def _restore_table_rows(client, table, rows, conflict_col='id'):
     rows = rows or []
     try:
         if conflict_col:
-            client.delete(table, {conflict_col: 'not.is.null'})
+            delete_response = client.delete(table, {conflict_col: 'not.is.null'})
+            if delete_response is None or getattr(delete_response, 'status_code', 500) >= 400:
+                return {
+                    'success': False,
+                    'message': getattr(delete_response, 'text', '') or f'{table} clear before restore failed',
+                    'count': 0,
+                }
         if rows:
             batch_size = 500
             for i in range(0, len(rows), batch_size):
@@ -18617,41 +19941,67 @@ def kb_data_v2():
         return jsonify({'success': False, 'message': str(e)}), 500
 
 
-@app.route('/api/kb/export', methods=['GET'])
+@app.route('/api/kb/export', methods=['GET', 'POST'])
 @login_required
 def kb_export():
     client = get_supabase_client()
     if not client:
         return jsonify({'success': False, 'message': '本地主库未配置'}), 400
+
+    export_payload = request.get_json(silent=True) if request.is_json else {}
+    export_payload = export_payload if isinstance(export_payload, dict) else {}
+
+    def export_arg(name, default=None):
+        value = request.values.get(name)
+        return export_payload.get(name, default) if value is None else value
     
-    table = request.args.get('table', 'knowledge_base_v1')
+    table = export_arg('table', 'knowledge_base_v1')
     
     if table != 'knowledge_base_v1':
         return jsonify({'success': False, 'message': 'Invalid table'}), 400
     
     # Filter params
     filters = {}
+    ids_param = export_arg('ids')
+    if isinstance(ids_param, str) and ids_param.startswith('in.'):
+        selected_ids = []
+    elif isinstance(ids_param, str) and not ids_param.strip().startswith('['):
+        selected_ids = [value.strip() for value in ids_param.split(',') if value.strip()]
+    else:
+        selected_ids = _kb_parse_selected_values(ids_param)
+    selected_categories = _kb_parse_selected_values(export_arg('product_categories'))
+    selected_tag_names = _kb_parse_selected_values(export_arg('tagNames') or export_arg('tag_names'))
+    selected_tag_mode = str(export_arg('tagMode') or 'OR').strip().upper()
+    selected_tag_mode = 'AND' if selected_tag_mode == 'AND' else 'OR'
+    mapping_category = str(export_arg('mappingCategory') or '').strip()
+    url_search = str(export_arg('url') or '').strip()
+    local_draft_ids = set(_kb_parse_selected_values(export_arg('local_draft_ids')))
+    excluded_local_draft_ids = set(_kb_parse_selected_values(export_arg('exclude_local_draft_ids')))
+    python_filter_similar = ''
+    python_filter_categories = selected_categories
+    python_filter_mapping_category = mapping_category
+    python_filter_tag_ids = None
     
     # ID Search
-    id_search = request.args.get('id')
+    if _formal_release_filter_enabled():
+        filters['kb_scope'] = 'eq.formal'
+    id_search = export_arg('id')
     if id_search:
         filters['question_wiki_id'] = f"ilike.*{id_search}*"
         
     # Selected IDs (for Export Selected)
-    ids_param = request.args.get('ids')
-    if ids_param:
+    if isinstance(ids_param, str) and ids_param.startswith('in.'):
+        filters['question_wiki_id'] = ids_param
+    elif selected_ids:
         # Check if it's already in format or just comma separated list
         # We assume comma separated list of IDs from frontend
         # PostgREST expects: in.(val1,val2)
-        if not ids_param.startswith('in.'):
-             filters['question_wiki_id'] = f"in.({ids_param})"
-        else:
-             filters['question_wiki_id'] = ids_param
+        filters['question_wiki_id'] = _postgrest_in_str(selected_ids)
 
     # Product Search
-    product_search = request.args.get('product') or request.args.get('productName')
-    selected_products = _kb_parse_selected_values(request.args.get('product_values'))
-    product_match_mode = str(request.args.get('product_match_mode') or 'any').strip().lower()
+    product_search = export_arg('product') or export_arg('productName')
+    selected_products = _kb_parse_selected_values(export_arg('product_values'))
+    product_match_mode = str(export_arg('product_match_mode') or 'any').strip().lower()
     if product_match_mode not in {'any', 'all'}:
         product_match_mode = 'any'
     request.environ['kb.product_match_mode'] = product_match_mode
@@ -18659,54 +20009,159 @@ def kb_export():
         filters['product_name'] = f"ilike.*{product_search}*"
 
     # Keyword
-    keyword = request.args.get('keyword')
+    keyword = export_arg('keyword')
     if keyword:
         filters['or'] = f"(question.ilike.*{keyword}*,answer.ilike.*{keyword}*)"
 
-    question_search = request.args.get('question')
+    question_search = export_arg('question')
     if question_search:
         filters['question'] = f"ilike.*{question_search}*"
+
+    similar_question_search = export_arg('similar_question')
+    if similar_question_search:
+        python_filter_similar = str(similar_question_search).strip()
         
-    answer_search = request.args.get('answer')
+    answer_search = export_arg('answer')
     if answer_search:
         filters['answer'] = f"ilike.*{answer_search}*"
 
-    answer_type_search = request.args.get('answer_type')
-    selected_answer_types = _kb_parse_selected_values(request.args.get('answer_type_values'))
+    answer_type_search = export_arg('answer_type')
+    selected_answer_types = _kb_parse_selected_values(export_arg('answer_type_values'))
     if selected_answer_types:
         filters['answer_type'] = _postgrest_in_str(selected_answer_types)
     elif answer_type_search:
         filters['answer_type'] = f"ilike.*{answer_type_search}*"
         
     # Review Status (Added for consistency with kb_data)
-    review_status_search = request.args.get('review_status')
+    review_status_search = export_arg('review_status')
     if review_status_search and table == 'knowledge_base_v1':
         statuses = review_status_search.split(',')
         if len(statuses) > 0:
-             # PostgREST in filter: in.(val1,val2)
-             filters['review_status'] = f"in.({','.join(statuses)})"
+             filters['review_status'] = _postgrest_in_str(statuses)
         
     # Columns to export
-    columns_param = request.args.get('columns')
+    columns_param = export_arg('columns')
     columns = columns_param if columns_param else '*'
 
     # Sorting
-    sort_by = request.args.get('sortBy')
-    sort_dir = request.args.get('sortDir', 'desc')
+    sort_by = export_arg('sortBy')
+    sort_dir = export_arg('sortDir', 'desc')
     if not sort_by:
         sort_by = 'question_wiki_id' if 'knowledge_base_v1' in table else 'id'
 
     try:
-        # Product selections are matched as complete model names after fetching,
-        # because one KB row can contain several comma-separated products.
-        query_columns = columns
-        if selected_products and columns_param:
-            requested_columns = [c.strip() for c in columns_param.split(',') if c.strip()]
-            if 'product_name' not in requested_columns:
-                query_columns = ','.join(requested_columns + ['product_name'])
-        all_data = client.select_all(table, filters, order_by=sort_by, order_dir=sort_dir, columns=query_columns)
+        # Keep predicate fields available until every current list filter has
+        # been applied, then trim to the user's selected export columns.
+        requested_columns = [c.strip() for c in str(columns_param or '').split(',') if c.strip()]
+        query_column_names = list(requested_columns)
+        for field in (
+            'question_wiki_id', 'product_name', 'product_category_name',
+            'similar_questions', 'image_urls', 'video_urls', 'file_urls', 'link_url',
+        ):
+            if field not in query_column_names:
+                query_column_names.append(field)
+        query_columns = '*' if columns == '*' else ','.join(query_column_names)
+        all_data = client.select_all(
+            table, filters, order_by=sort_by, order_dir=sort_dir,
+            columns=query_columns, use_formal=False,
+        )
         if selected_products:
             all_data = [row for row in (all_data or []) if _kb_matches_selected_products(row, selected_products)]
+
+        if python_filter_categories:
+            all_data = [
+                row for row in all_data
+                if any(
+                    category.lower() in str(row.get('product_category_name') or '').lower()
+                    for category in python_filter_categories
+                )
+            ]
+
+        if python_filter_similar:
+            similar_query = _sm_norm_for_sim(python_filter_similar)
+            similar_tokens = [
+                _sm_norm_for_sim(value)
+                for value in re.split(r'[\s,，;；、/|]+', python_filter_similar)
+                if str(value or '').strip()
+            ]
+            similar_tokens = [token for token in similar_tokens if token]
+            all_data = [
+                row for row in all_data
+                if (lambda normalized: bool(normalized) and (
+                    all(token in normalized for token in similar_tokens)
+                    if similar_tokens else similar_query in normalized
+                ))(_sm_norm_for_sim(' '.join(_parse_similar_questions(row.get('similar_questions')))))
+            ]
+
+        if url_search:
+            clean_url_search = url_search.lower().replace('https://', '').replace('http://', '')
+            def row_matches_url(row):
+                for field in ('image_urls', 'video_urls', 'file_urls'):
+                    value = row.get(field)
+                    if isinstance(value, str):
+                        try:
+                            value = json.loads(value)
+                        except (TypeError, ValueError):
+                            value = _split_text_list_value(value, is_url_list=True)
+                    values = value if isinstance(value, (list, tuple)) else [value]
+                    if any(clean_url_search in str(item or '').lower().replace('https://', '').replace('http://', '') for item in values):
+                        return True
+                link = str(row.get('link_url') or '').lower().replace('https://', '').replace('http://', '')
+                return clean_url_search in link
+            all_data = [row for row in all_data if row_matches_url(row)]
+
+        if python_filter_mapping_category:
+            mapping_index = _build_kb_mapping_tag_index(get_model_mappings())
+            all_data = [
+                row for row in all_data
+                if python_filter_mapping_category in _mapping_categories_for_product_value(
+                    row.get('product_name'), index=mapping_index
+                )
+            ]
+
+        if selected_tag_names:
+            tag_rows = client.select_all('kb_tags', columns='id,name', page_size=1000) or []
+            tag_ids_by_name = {
+                str(row.get('name') or '').strip().lower(): str(row.get('id'))
+                for row in tag_rows
+                if isinstance(row, dict) and row.get('id') and row.get('name')
+            }
+            wanted_tag_ids = {
+                tag_ids_by_name[name.strip().lower()]
+                for name in selected_tag_names if name.strip().lower() in tag_ids_by_name
+            }
+            if not wanted_tag_ids:
+                all_data = []
+            else:
+                tag_maps = client.select_all(
+                    'kb_item_tags',
+                    filters={'library_type': 'eq.current'},
+                    columns='question_wiki_id,tag_id',
+                    page_size=1000,
+                ) or []
+                item_tags = {}
+                for row in tag_maps:
+                    if not isinstance(row, dict) or str(row.get('tag_id')) not in wanted_tag_ids:
+                        continue
+                    wiki_id = str(row.get('question_wiki_id') or '').strip()
+                    if wiki_id:
+                        item_tags.setdefault(wiki_id, set()).add(str(row.get('tag_id')))
+                if selected_tag_mode == 'AND':
+                    allowed_tagged_ids = {
+                        wiki_id for wiki_id, tag_ids in item_tags.items()
+                        if wanted_tag_ids.issubset(tag_ids)
+                    }
+                else:
+                    allowed_tagged_ids = set(item_tags)
+                all_data = [
+                    row for row in all_data
+                    if str(row.get('question_wiki_id') or '').strip() in allowed_tagged_ids
+                ]
+
+        if local_draft_ids:
+            all_data = [row for row in all_data if str(row.get('question_wiki_id') or '').strip() in local_draft_ids]
+        if excluded_local_draft_ids:
+            all_data = [row for row in all_data if str(row.get('question_wiki_id') or '').strip() not in excluded_local_draft_ids]
         
         # Convert to DataFrame
         df = pd.DataFrame(all_data)
@@ -19466,8 +20921,6 @@ def _kd_content_hash(row):
         'similar_questions': _kd_string_list(row.get('similar_questions')),
         'product_category_name': str(row.get('product_category_name') or ''),
         'product_name': _kd_string_list(row.get('product_name')),
-        'keyword_list': _kd_string_list(row.get('keyword_list')),
-        'error_list': _kd_string_list(row.get('error_list')),
     }
     return hashlib.sha256(_kd_json_dump(payload).encode('utf-8')).hexdigest()
 
@@ -19554,7 +21007,7 @@ def _kd_fetch_source_rows(library):
         raise RuntimeError(_db_not_configured_message())
     columns = (
         'question_wiki_id,question,answer,similar_questions,product_name,'
-        'product_category_name,keyword_list,error_list,update_time'
+        'product_category_name,update_time'
     )
     return client.select_all(
         library,
@@ -19622,8 +21075,6 @@ def _kd_sync_index(task, progress_callback=None, cancel_check=None, mode='increm
             question,
             answer,
             ' '.join(similar_questions),
-            ' '.join(_kd_string_list(row.get('keyword_list'))),
-            ' '.join(_kd_string_list(row.get('error_list'))),
         )
         intent_text = _kd_index_intent_text(question, similar_questions)
         intent_key = _sm_embedding_cache_key(intent_text, config)
@@ -19731,7 +21182,7 @@ def _kd_sync_index(task, progress_callback=None, cancel_check=None, mode='increm
         ).count()
         report(ready_count, total, cache_hits, 0, '索引任务已取消')
     elif embedding_error:
-        report(total, total, cache_hits, failed_count, 'Embedding 不可用，继续使用本地召回')
+        report(total, total, cache_hits, failed_count, 'Embedding 不可用，查重已停止')
     else:
         report(total, total, cache_hits, 0, f'索引已就绪：{total}/{total}')
     return {
@@ -19774,34 +21225,38 @@ def _kd_retrieve_candidates(task):
     except Exception as exc:
         db.session.rollback()
         embedding_error = str(exc or 'Embedding 查询失败').replace('\n', ' ')[:500]
-        query_vectors = None
+        return [], {'embedding_error': embedding_error, 'channels': []}
+    if not query_vectors or len(query_vectors) < 2 or not query_vectors[0] or not query_vectors[1]:
+        return [], {'embedding_error': 'Embedding 不可用', 'channels': []}
 
-    query_category = _kd_norm(task.product_category_name)
+    query_category = _kd_norm(task.product_category_name or '扫地机')
     query_models = {_kd_norm(item) for item in _kd_json_load(task.product_names_json, []) if _kd_norm(item)}
     query_terms = set(_kd_topic_terms(task.question, task.answer))
     scored = []
     for item in indexes:
+        if item.index_status != 'ready':
+            return [], {'embedding_error': 'Embedding 索引不可用', 'channels': []}
         intent_text = _kd_index_intent_text(item.question, _kd_json_load(item.similar_questions_json, []))
-        question_score = _ai_cosine_sim(task.question, intent_text)
-        answer_score = _ai_cosine_sim(task.answer, item.answer)
-        algorithm = 'ngram_fallback'
-        if query_vectors and item.index_status == 'ready':
-            intent_vector = cached_vectors.get(item.intent_cache_key)
-            content_keys = _kd_json_load(item.content_cache_keys_json, [])
-            content_vector = cached_vectors.get(content_keys[0]) if content_keys else None
-            if intent_vector:
-                question_score = _sm_vector_cosine(query_vectors[0], intent_vector)
-                algorithm = 'embedding'
-            if content_vector:
-                answer_score = _sm_vector_cosine(query_vectors[1], content_vector)
-                algorithm = 'embedding'
+        question_score = 0.0
+        answer_score = 0.0
+        intent_vector = cached_vectors.get(item.intent_cache_key)
+        content_keys = _kd_json_load(item.content_cache_keys_json, [])
+        content_vector = cached_vectors.get(content_keys[0]) if content_keys else None
+        if not intent_vector or (item.answer and not content_vector):
+            return [], {'embedding_error': 'Embedding 索引向量缺失', 'channels': []}
+        question_score = _sm_vector_cosine(query_vectors[0], intent_vector)
+        if content_vector:
+            answer_score = _sm_vector_cosine(query_vectors[1], content_vector)
+        algorithm = 'embedding'
 
-        category_norm = _kd_norm(item.product_category_name)
+        category_norm = _kd_norm(item.product_category_name or '扫地机')
         model_norms = {_kd_norm(value) for value in _kd_json_load(item.product_names_json, []) if _kd_norm(value)}
         item_terms = set(_kd_json_load(item.topic_terms_json, []))
         term_overlap = sorted(query_terms & item_terms, key=lambda value: (-len(value), value))
-        category_match = bool(query_category and category_norm and query_category == category_norm)
-        category_conflict = bool(query_category and category_norm and query_category != category_norm)
+        category_match = query_category == category_norm
+        category_conflict = query_category != category_norm
+        if category_conflict:
+            continue
         model_overlap = sorted(query_models & model_norms)
         model_conflict = bool(query_models and model_norms and not model_overlap)
         structured_score = 0.0
@@ -19829,6 +21284,7 @@ def _kd_retrieve_candidates(task):
             'category_conflict': category_conflict,
             'model_overlap': model_overlap,
             'model_conflict': model_conflict,
+            'model_info_incomplete': not query_models or not model_norms,
             'algorithm': algorithm,
             'channels': [],
             'fusion_score': 0.0,
@@ -19841,7 +21297,7 @@ def _kd_retrieve_candidates(task):
             ('embedding_content', _kd_ranked_channel(scored, 'answer_similarity', 50, 0.05)),
         ])
     else:
-        channels.append(('ngram_fallback', _kd_ranked_channel(scored, 'local_similarity', 80, 0.01)))
+        channels = []
     channels.append(('structured', _kd_ranked_channel(scored, 'structured_score', 50, 0.0)))
 
     fused = {}
@@ -19851,18 +21307,13 @@ def _kd_retrieve_candidates(task):
             target['fusion_score'] += 1.0 / (60.0 + rank)
             if channel_name not in target['channels']:
                 target['channels'].append(channel_name)
-    if not fused:
-        for candidate in _kd_ranked_channel(scored, 'local_similarity', min(20, task.top_k), 0.0):
-            fused[candidate['question_wiki_id']] = candidate
-            candidate['channels'] = ['ngram_fallback']
-
     results = list(fused.values())
     for candidate in results:
         candidate['fusion_score'] = round(
             candidate['fusion_score'] + candidate['structured_score'] * 0.01,
             6,
         )
-        if candidate['category_conflict'] or candidate['model_conflict']:
+        if candidate['model_conflict']:
             candidate['fusion_score'] = round(candidate['fusion_score'] * 0.9, 6)
         if candidate['model_conflict']:
             relationship = 'conflicting'
@@ -20057,10 +21508,30 @@ def _kd_run_task(task_id, retry_stage='all'):
             if task.cancel_requested:
                 _kd_update_task(task_id, status='cancelled', stage='cancelled', message='任务已取消')
                 return
+            if embedding_error:
+                _kd_update_task(
+                    task_id,
+                    status='failed',
+                    stage='completed',
+                    message='Embedding 不可用，查重已停止，请检查配置后重试',
+                    failed_stages_json=_kd_json_dump(['embedding']),
+                    analysis_json=_kd_json_dump({'reason': 'Embedding 不可用'}),
+                )
+                return
             _kd_update_task(task_id, stage='recalling', message='正在执行多路候选召回')
             task = KBDuplicateCheckTask.query.get(str(task_id))
             candidates, recall_meta = _kd_retrieve_candidates(task)
             embedding_error = embedding_error or recall_meta.get('embedding_error') or ''
+            if embedding_error:
+                _kd_update_task(
+                    task_id,
+                    status='failed',
+                    stage='completed',
+                    message='Embedding 不可用，查重已停止，请检查配置后重试',
+                    failed_stages_json=_kd_json_dump(['embedding']),
+                    analysis_json=_kd_json_dump({'reason': 'Embedding 不可用'}),
+                )
+                return
             completed = [value for value in completed if value not in ('embedding', 'ngram_fallback', 'structured')]
             failed = [value for value in failed if value != 'embedding']
             completed.append('structured')
@@ -20499,13 +21970,101 @@ def kb_duplicate_check_decision():
         return jsonify({'success': False, 'message': '查重任务不存在'}), 404
     if decision not in _KD_ACTIONS:
         return jsonify({'success': False, 'message': '人工结论无效'}), 400
+    selected_ids = _kd_string_list(payload.get('source_ids'), limit=50)
+    if decision == 'no_add':
+        _kd_update_task(
+            task_id,
+            human_decision=decision,
+            human_note=str(payload.get('note') or '').strip()[:4000],
+            selected_source_ids_json=_kd_json_dump(selected_ids),
+            status='done',
+            stage='completed',
+            message='人工结论为无需新增，查重任务已完成',
+        )
+        return jsonify({'success': True, 'completed': True, 'message': '人工结论已保存，任务已完成'})
     _kd_update_task(
         task_id,
         human_decision=decision,
         human_note=str(payload.get('note') or '').strip()[:4000],
-        selected_source_ids_json=_kd_json_dump(_kd_string_list(payload.get('source_ids'), limit=50)),
+        selected_source_ids_json=_kd_json_dump(selected_ids),
+        status='pending_action',
+        stage='completed',
+        message='人工结论已保存，等待目标知识实际保存后完成任务',
     )
-    return jsonify({'success': True, 'message': '人工结论已保存'})
+    return jsonify({'success': True, 'completed': False, 'message': '人工结论已保存，目标知识保存成功后才会完成查重任务'})
+
+
+def _kd_validate_save_context(payload, wiki_id, is_create):
+    task_id = str(payload.get('duplicate_check_task_id') or '').strip()
+    if not task_id:
+        return None
+    task = db.session.get(KBDuplicateCheckTask, task_id)
+    if not _kd_task_owned(task) or task.status != 'pending_action':
+        return jsonify({'success': False, 'message': '查重任务没有等待保存的动作'}), 409
+    expected_action = 'create_new' if is_create else 'update_existing'
+    selected_ids = _kd_json_load(task.selected_source_ids_json, [])
+    if task.human_decision != expected_action or (not is_create and selected_ids != [wiki_id]):
+        return jsonify({'success': False, 'message': '本次保存与查重任务确认的目标不一致'}), 409
+    return None
+
+
+@app.after_request
+def _kd_attach_save_receipt(response):
+    if request.method != 'POST' or response.status_code >= 400:
+        return response
+    is_update = request.path == '/api/kb/update'
+    is_release_save = bool(re.fullmatch(r'/api/kb/[^/]+/changes', request.path))
+    if not (is_update or is_release_save):
+        return response
+    payload = request.get_json(silent=True) or {}
+    task_id = str(payload.get('duplicate_check_task_id') or '').strip()
+    result = response.get_json(silent=True)
+    if not task_id or not isinstance(result, dict) or not (result.get('success') or result.get('ok')) or result.get('no_change'):
+        return response
+    task = db.session.get(KBDuplicateCheckTask, task_id)
+    if not _kd_task_owned(task):
+        return response
+    wiki_id = str(result.get('question_wiki_id') or result.get('kb_id') or payload.get('question_wiki_id') or '')
+    if not wiki_id and is_release_save:
+        wiki_id = request.view_args.get('kb_id', '')
+    if not wiki_id:
+        return response
+    receipt = {'task_id': task_id, 'wiki_id': wiki_id, 'actor': _kd_task_username(),
+               'action': task.human_decision, 'operation_id': payload.get('operation_id')}
+    result['duplicate_check_save_receipt'] = URLSafeTimedSerializer(
+        app.config['SECRET_KEY'], salt='duplicate-check-save').dumps(receipt)
+    response.set_data(app.json.dumps(result))
+    return response
+
+
+@app.route('/api/kb/duplicate-check/complete-after-save', methods=['POST'])
+@login_required
+def kb_duplicate_check_complete_after_save():
+    payload = request.get_json(silent=True) or {}
+    task_id = str(payload.get('task_id') or '').strip()
+    wiki_id = str(payload.get('question_wiki_id') or '').strip()
+    task = KBDuplicateCheckTask.query.get(task_id) if task_id else None
+    if not _kd_task_owned(task):
+        return jsonify({'success': False, 'message': '查重任务不存在'}), 404
+    if task.human_decision not in {'create_new', 'update_existing'} or not wiki_id:
+        return jsonify({'success': False, 'message': '当前任务没有等待确认的新增或扩充动作'}), 409
+    try:
+        receipt = URLSafeTimedSerializer(app.config['SECRET_KEY'], salt='duplicate-check-save').loads(
+            str(payload.get('save_receipt') or ''), max_age=7 * 24 * 3600)
+    except (BadSignature, SignatureExpired):
+        return jsonify({'success': False, 'message': '缺少有效的本次保存凭据，请从查重任务重新打开目标并保存'}), 409
+    if any((receipt.get('task_id') != task_id, receipt.get('wiki_id') != wiki_id,
+            receipt.get('actor') != _kd_task_username(), receipt.get('action') != task.human_decision)):
+        return jsonify({'success': False, 'message': '保存凭据与当前查重任务或目标知识不一致'}), 409
+    if task.human_decision == 'update_existing' and _kd_json_load(task.selected_source_ids_json, []) != [wiki_id]:
+        return jsonify({'success': False, 'message': '保存目标与查重任务所选知识不一致'}), 409
+    _kd_update_task(
+        task_id,
+        status='done',
+        stage='completed',
+        message=f'目标知识 {wiki_id} 已保存，查重任务完成',
+    )
+    return jsonify({'success': True, 'message': '已确认目标知识保存成功，查重任务完成'})
 
 
 @app.route('/api/kb/duplicate-check/cancel', methods=['POST'])
@@ -23641,6 +25200,53 @@ def _sync_submit_matrix_columns(client, changes):
     return len(payload)
 
 
+def _submit_unified_matrix_rpc(client, operation_id, actor, source_code, change):
+    """Retry an uncertain RPC with the same idempotency key before classifying it."""
+    payload = {
+        'p_operation_id': operation_id,
+        'p_actor': actor,
+        'p_source_code': source_code,
+        'p_changes': [change],
+    }
+    last_error = '统一写入未返回结果'
+
+    for attempt in range(2):
+        try:
+            response = client.rpc('public.submit_matrix_changes_unified', payload)
+        except Exception as exc:
+            last_error = str(exc)[:1000] or last_error
+            continue
+
+        status_code = getattr(response, 'status_code', 500) if response is not None else 500
+        body = {}
+        if response is not None:
+            try:
+                body = response.json()
+                if isinstance(body, list) and body:
+                    body = body[0]
+            except Exception:
+                body = {}
+
+        if 200 <= status_code < 300 and isinstance(body, dict) and body.get('success') is True:
+            return {'success': True, 'outcome_unknown': False, 'message': '', 'response': response}
+
+        detail = (
+            (body.get('message') or body.get('error') or '')
+            if isinstance(body, dict) else ''
+        ) or (getattr(response, 'text', '') if response is not None else '') or '统一写入失败'
+        sqlstate = str(body.get('code') or '').strip().upper() if isinstance(body, dict) else ''
+        definitive_http_error = status_code in {401, 403, 404, 405}
+        definitive_sql_error = (
+            len(sqlstate) == 5
+            and sqlstate[:2] not in {'08', '57'}
+        )
+        if definitive_http_error or (400 <= status_code < 500 and definitive_sql_error):
+            return {'success': False, 'outcome_unknown': False, 'message': detail, 'response': response}
+        last_error = detail
+
+    return {'success': False, 'outcome_unknown': True, 'message': last_error, 'response': None}
+
+
 @app.route('/api/matrix/submit_changes', methods=['POST'])
 @login_required
 def submit_matrix_changes():
@@ -23713,12 +25319,61 @@ def submit_matrix_changes():
             'review_batches': [batch.batch_id for batch in stale_batches],
         }), 409
 
+    _maybe_pull_matrix_and_logs_from_supabase(force=False)
+    existing_op = MatrixSubmitOperation.query.filter_by(operation_id=operation_id).first()
+    if existing_op and existing_op.created_by != current_user.username:
+        return jsonify({'success': False, 'code': 'operation_id_conflict',
+                        'message': 'operation_id 已被其他用户使用'}), 409
+    existing_buttons = Button.query.filter_by(operation_id=operation_id).all()
+    existing_keys = {
+        (str(row.question_wiki_id).strip(), str(row.product_name).strip()): row
+        for row in existing_buttons
+    }
+    for change in normalized:
+        previous = existing_keys.get((change['question_wiki_id'], change['product_name']))
+        if previous and (bool(previous.old_is_configured) != bool(change['old_is_configured'])
+                         or bool(previous.new_is_configured) != bool(change['new_is_configured'])
+                         or str(previous.edit_source or '') != str(change['edit_source'] or '')):
+            return jsonify({'success': False, 'code': 'operation_id_conflict',
+                            'message': 'operation_id 已用于不同的单元格变更'}), 409
+
+    submitted_changes = [dict(change) for change in normalized]
+    previous_details = {}
+    if existing_op and existing_op.error_message:
+        try:
+            previous_details = json.loads(existing_op.error_message)
+        except (TypeError, ValueError):
+            pass
+    previous_request = previous_details.get('submitted_changes')
+    if previous_request is not None and any(change not in previous_request for change in submitted_changes):
+        return jsonify({'success': False, 'code': 'operation_id_conflict',
+                        'message': 'operation_id 已用于其他提交内容'}), 409
+    if existing_op and existing_op.status == 'success':
+        requested_keys = {(change['question_wiki_id'], change['product_name']) for change in normalized}
+        if not requested_keys <= existing_keys.keys():
+            return jsonify({'success': False, 'code': 'operation_id_conflict',
+                            'message': 'operation_id 已用于其他单元格'}), 409
+        return jsonify({'success': True, 'operation_id': operation_id, 'idempotent': True,
+                        'written': len(existing_buttons),
+                        'item_results': previous_details.get('item_results') or [
+                            {'question_wiki_id': change['question_wiki_id'], 'product_name': change['product_name'],
+                             'phase': 'submitted', 'success': True, 'message': '已提交，本次为重复请求'}
+                            for change in normalized]})
+
     # Run local release guards before the authoritative PostgreSQL transaction.
     # Otherwise a blocked or stale clone batch could be committed remotely and
     # only then receive a 409 response from this process.
     unified_remote = None
+    remote_client = None
+    matrix_item_results = []
     if is_supabase_matrix_enabled() and formal_changes:
         remote_client = get_supabase_client()
+        if not remote_client:
+            return jsonify({'success': False, 'message': '主库不可用，正式矩阵提交失败',
+                            'operation_id': operation_id, 'item_results': [
+                {'question_wiki_id': change['question_wiki_id'], 'product_name': change['product_name'],
+                 'phase': 'formal_write', 'success': False, 'message': '主库不可用'}
+                for change in normalized]}), 503
         if remote_client:
             try:
                 _sync_submit_matrix_columns(remote_client, normalized)
@@ -23729,62 +25384,94 @@ def submit_matrix_changes():
                     'message': str(exc),
                     'operation_id': operation_id,
                 }), 409
-            rpc_response = remote_client.rpc('public.submit_matrix_changes_unified', {
-                'p_operation_id': operation_id,
-                'p_actor': current_user.username,
-                'p_source_code': source_code,
-                'p_changes': formal_changes,
-            })
-            if rpc_response is None or getattr(rpc_response, 'status_code', 500) >= 400:
+            successful_formal_changes = []
+            unknown_formal_changes = []
+            for change_index, change in enumerate(formal_changes):
+                item_key = '|'.join((
+                    str(change.get('question_wiki_id') or '').strip(),
+                    str(change.get('product_name') or '').strip(),
+                    str(bool(change.get('old_is_configured'))),
+                    str(bool(change.get('new_is_configured'))),
+                ))
+                item_operation_id = f"{operation_id[:72]}-{hashlib.sha256(item_key.encode('utf-8')).hexdigest()[:24]}"
+                rpc_result = _submit_unified_matrix_rpc(
+                    remote_client, item_operation_id, current_user.username, source_code, change
+                )
+                matrix_item_results.append({
+                    'question_wiki_id': str(change.get('question_wiki_id') or '').strip(),
+                    'product_name': str(change.get('product_name') or '').strip(),
+                    'phase': 'formal_write_unknown' if rpc_result['outcome_unknown'] else 'formal_write',
+                    'success': rpc_result['success'],
+                    'message': rpc_result['message'],
+                    'item_operation_id': item_operation_id,
+                    'outcome_unknown': rpc_result['outcome_unknown'],
+                })
+                if rpc_result['success']:
+                    successful_formal_changes.append(change)
+                elif rpc_result['outcome_unknown']:
+                    unknown_formal_changes.append(change)
+                    break
+
+            if unknown_formal_changes:
+                matrix_item_results.extend({
+                    'question_wiki_id': str(change.get('question_wiki_id') or '').strip(),
+                    'product_name': str(change.get('product_name') or '').strip(),
+                    'phase': 'formal_write_not_attempted',
+                    'success': False,
+                    'message': '前一正式项的远端提交结果无法确认，未尝试本项',
+                } for change in formal_changes[change_index + 1:])
+                matrix_item_results.extend({
+                    'question_wiki_id': str(change.get('question_wiki_id') or '').strip(),
+                    'product_name': str(change.get('product_name') or '').strip(),
+                    'phase': 'pending_write_not_attempted',
+                    'success': False,
+                    'message': '正式项的远端提交结果无法确认，未写入待上线记录',
+                } for change in pending_changes)
+
+                db.session.rollback()
+                try:
+                    failed_operation = MatrixSubmitOperation.query.filter_by(operation_id=operation_id).first()
+                    if not failed_operation:
+                        failed_operation = MatrixSubmitOperation(
+                            operation_id=operation_id,
+                            created_by=current_user.username,
+                        )
+                        db.session.add(failed_operation)
+                    failed_operation.status = 'failed'
+                    failed_operation.attempts = max(failed_operation.attempts or 0, attempt)
+                    failed_operation.error_message = json.dumps({
+                        'message': '远端矩阵提交结果无法确认，已停止本地写入',
+                        'submitted_changes': submitted_changes,
+                        'item_results': matrix_item_results,
+                    }, ensure_ascii=False)
+                    db.session.commit()
+                except Exception:
+                    db.session.rollback()
+
                 return jsonify({
                     'success': False,
-                    'code': 'unified_write_failed',
-                    'message': getattr(rpc_response, 'text', '') or '统一提交事务失败',
+                    'code': 'matrix_remote_outcome_unknown',
+                    'message': '远端矩阵提交结果暂时无法确认，已停止本地写入。请用同一 operation_id 重试以查询或完成提交。',
                     'operation_id': operation_id,
-                }), 409
-            try:
-                rpc_body = rpc_response.json()
-                if isinstance(rpc_body, list) and rpc_body:
-                    rpc_body = rpc_body[0]
-                if isinstance(rpc_body, dict) and rpc_body.get('success') is False:
-                    return jsonify(rpc_body), 409
-                unified_remote = rpc_body if isinstance(rpc_body, dict) else {'success': True}
-            except Exception:
-                unified_remote = {'success': True}
+                    'item_results': matrix_item_results,
+                }), 503
 
-    _maybe_pull_matrix_and_logs_from_supabase(force=False)
-    
-    existing_op = MatrixSubmitOperation.query.filter_by(operation_id=operation_id).first()
-    if existing_op and existing_op.status == 'success':
-        existing_changes = sorted((
-            str(row.question_wiki_id or '').strip(),
-            str(row.product_name or '').strip(),
-            bool(row.old_is_configured),
-            bool(row.new_is_configured),
-            str(row.edit_source or '').strip(),
-        ) for row in Button.query.filter_by(operation_id=operation_id).all())
-        requested_changes = sorted((
-            str(change['question_wiki_id']).strip(),
-            str(change['product_name']).strip(),
-            bool(change['old_is_configured']),
-            bool(change['new_is_configured']),
-            str(change['edit_source'] or '').strip(),
-        ) for change in normalized)
-        if existing_op.created_by != current_user.username or existing_changes != requested_changes:
-            return jsonify({
-                'success': False,
-                'code': 'operation_id_conflict',
-                'message': 'operation_id 已被其他提交请求使用',
-            }), 409
-        written = Button.query.filter_by(operation_id=operation_id).count()
-        return jsonify({'success': True, 'operation_id': operation_id, 'written': written})
-    if existing_op and existing_op.created_by != current_user.username:
-        return jsonify({
-            'success': False,
-            'code': 'operation_id_conflict',
-            'message': 'operation_id 已被其他提交请求使用',
-        }), 409
-    
+            formal_changes = successful_formal_changes
+            normalized = successful_formal_changes + pending_changes
+            if not normalized:
+                return jsonify({
+                    'success': False,
+                    'code': 'matrix_items_failed',
+                    'message': '所有矩阵提交项均失败，未写入待上线变更',
+                    'operation_id': operation_id,
+                    'item_results': matrix_item_results,
+                }), 409
+            unified_remote = {
+                'success': True,
+                'item_results': matrix_item_results,
+                'written': len(successful_formal_changes),
+            }
+
     try:
         if not existing_op:
             existing_op = MatrixSubmitOperation(
@@ -23801,6 +25488,7 @@ def submit_matrix_changes():
         db.session.flush()
         
         conflict_errors = []
+        conflicted_keys = set()
         ready_review_changes = _ready_clone_review_changes()
         association_audit = {}
         wiki_ids = []
@@ -23850,15 +25538,54 @@ def submit_matrix_changes():
                     })
                 _apply_ready_clone_review_change(c, review_batch)
             elif current_val != new_val:
-                conflict_errors.append(f'第 {idx + 1} 条: 冲突：当前库值({current_val}) 与待提交 after({new_val}) 不一致')
-        
-        if conflict_errors:
-            raise ValueError('\n'.join(conflict_errors))
+                if unified_remote and c in formal_changes:
+                    # The authoritative RPC already committed this item. Refresh its local projection.
+                    local_row = ProductMatrix.query.filter_by(question_wiki_id=wiki_id, product_name=product_name).first()
+                    if local_row:
+                        local_row.is_configured = new_val
+                else:
+                    conflicted_keys.add((wiki_id, product_name))
+                    matrix_item_results.append({
+                        'question_wiki_id': wiki_id, 'product_name': product_name,
+                        'phase': 'local_validation', 'success': False,
+                        'message': f'当前矩阵值({current_val}) 与待提交值({new_val}) 不一致',
+                    })
+        normalized = [c for c in normalized if (c['question_wiki_id'], c['product_name']) not in conflicted_keys]
+        pending_changes = [c for c in pending_changes if c in normalized]
+        formal_changes = [c for c in formal_changes if c in normalized]
         db.session.flush()
         
+        successful_pending_changes = []
+        for change in pending_changes:
+            item_key = json.dumps([change['question_wiki_id'], change['product_name'],
+                                   bool(change['old_is_configured']), bool(change['new_is_configured'])],
+                                  ensure_ascii=False)
+            item_operation_id = f"{operation_id[:64]}-pending-{hashlib.sha256(item_key.encode('utf-8')).hexdigest()[:24]}"
+            try:
+                pending_result = _NEW_PRODUCT_RELEASE_SERVICE.record_matrix_changes(
+                    [change], actor=current_user.username,
+                    source_module='新品录入' if source_code == 'new_product_entry' else '机型矩阵管理',
+                    operation_id=item_operation_id, pending_model_ids=[change['product_name']],
+                )
+                if not pending_result.get('ok'):
+                    raise RuntimeError(pending_result.get('message') or '待上线修改记录写入失败')
+                successful_pending_changes.append(change)
+                item_success, item_message = True, '已写入待上线记录'
+            except Exception as exc:
+                item_success, item_message = False, str(exc)
+            matrix_item_results.append({
+                'question_wiki_id': change['question_wiki_id'], 'product_name': change['product_name'],
+                'phase': 'pending_write', 'success': item_success, 'message': item_message,
+                'item_operation_id': item_operation_id,
+            })
+        pending_changes = successful_pending_changes
+        normalized = formal_changes + pending_changes
+
         now = datetime.utcnow()
         to_write = []
         for c in normalized:
+            if (c['question_wiki_id'], c['product_name']) in existing_keys:
+                continue
             diff_obj = {
                 'question_wiki_id': c['question_wiki_id'],
                 'product_name': c['product_name'],
@@ -23929,18 +25656,14 @@ def submit_matrix_changes():
                 if not supabase_info['button']['ok']:
                     raise RuntimeError(f"按钮提交日志写入失败 ({supabase_info['button']['status_code']}): {supabase_info['button']['text'] or 'unknown error'}")
         
-        if pending_changes:
-            pending_result = _NEW_PRODUCT_RELEASE_SERVICE.record_matrix_changes(
-                pending_changes,
-                actor=current_user.username,
-                source_module='新品录入' if source_code == 'new_product_entry' else '机型矩阵管理',
-                operation_id=operation_id,
-                pending_model_ids=list({str(c.get('product_name') or '').strip() for c in pending_changes}),
-            )
-            if not pending_result.get('ok'):
-                raise RuntimeError(pending_result.get('message') or '待上线修改记录写入失败，已阻止矩阵提交落库')
-
-        existing_op.status = 'success'
+        if not unified_remote:
+            matrix_item_results.extend({
+                'question_wiki_id': change['question_wiki_id'], 'product_name': change['product_name'],
+                'phase': 'local_submit', 'success': True, 'message': '本地矩阵提交已保存',
+            } for change in formal_changes)
+        existing_op.status = 'partial' if any(not item['success'] for item in matrix_item_results) else 'success'
+        existing_op.error_message = json.dumps({'submitted_changes': previous_request or submitted_changes,
+                                                'item_results': matrix_item_results}, ensure_ascii=False)
         _mark_ready_clone_review_batches_submitted()
         db.session.commit()
 
@@ -24101,18 +25824,25 @@ def submit_matrix_changes():
         except Exception as e:
             warnings.append(f"修改记录写入异常: {str(e)}")
 
-        out = {'success': True, 'operation_id': operation_id, 'written': len(to_write), 'supabase': supabase_info}
+        out = {
+            'success': bool(normalized),
+            'operation_id': operation_id,
+            'written': len(to_write),
+            'supabase': supabase_info,
+            'item_results': matrix_item_results,
+            'partial_success': any(not item['success'] for item in matrix_item_results),
+        }
         if warnings:
             out['warnings'] = warnings
-        return jsonify(out)
+        return jsonify(out), (200 if normalized else 409)
     except Exception as e:
         db.session.rollback()
-        if pending_changes and pending_result and pending_result.get('ok'):
-            _NEW_PRODUCT_RELEASE_SERVICE.compensate_matrix_operation(
-                operation_id,
-                actor=current_user.username,
-                reason=f'矩阵提交事务失败: {str(e)[:300]}',
-            )
+        for item in matrix_item_results:
+            if item.get('phase') == 'formal_write' and item.get('success'):
+                item['local_projection_error'] = str(e)
+        for item in matrix_item_results:
+            if item.get('phase') == 'pending_write' and item.get('success'):
+                item['local_projection_error'] = str(e)
         try:
             op = MatrixSubmitOperation.query.filter_by(operation_id=operation_id).first()
             if not op:
@@ -24120,12 +25850,22 @@ def submit_matrix_changes():
                 db.session.add(op)
             op.status = 'failed'
             op.attempts = max(op.attempts or 0, attempt)
-            op.error_message = str(e)
+            op.error_message = json.dumps({
+                'message': str(e),
+                'submitted_changes': previous_request or submitted_changes,
+                'item_results': matrix_item_results,
+            }, ensure_ascii=False)
             db.session.commit()
         except Exception:
             db.session.rollback()
         errors = str(e).split('\n') if str(e) else ['提交失败']
-        return jsonify({'success': False, 'message': 'Submit failed', 'errors': errors, 'operation_id': operation_id}), 500
+        return jsonify({
+            'success': False,
+            'message': 'Submit failed',
+            'errors': errors,
+            'operation_id': operation_id,
+            'item_results': matrix_item_results,
+        }), 500
 
 @app.route('/api/matrix/submit_logs/<operation_id>/details', methods=['GET'])
 @login_required
@@ -24345,6 +26085,25 @@ def get_matrix_submit_logs():
                     'error_message': op.get('error_message'),
                     'created_at': _dt_to_iso(op.get('created_at')),
                     'updated_at': _dt_to_iso(op.get('updated_at'))
+                })
+            remote_operation_ids = {
+                str(item.get('operation_id') or '').strip()
+                for item in data
+            }
+            local_ops = MatrixSubmitOperation.query.filter_by(status='failed').order_by(
+                MatrixSubmitOperation.updated_at.desc()
+            ).limit(limit).all()
+            for op in local_ops:
+                if op.operation_id in remote_operation_ids:
+                    continue
+                data.append({
+                    'operation_id': op.operation_id,
+                    'status': op.status,
+                    'attempts': op.attempts,
+                    'created_by': op.created_by,
+                    'error_message': op.error_message,
+                    'created_at': op.created_at.isoformat() + 'Z' if op.created_at else None,
+                    'updated_at': op.updated_at.isoformat() + 'Z' if op.updated_at else None,
                 })
             return jsonify({'success': True, 'data': data})
         else:
@@ -28660,29 +30419,46 @@ def kb_sync_downstream():
     One-click: pull latest V1 into 机型矩阵(merge) + 多媒体 link_previews + 评分 kb_scores.
     治理：月度召回仍依赖 Excel 导入；本接口会同步评分快照，治理页关联展示会随之更新。
     """
+    payload = request.get_json(silent=True) or {}
+    retry_step = str(payload.get('retry_step') or '').strip().lower()
+    allowed_steps = {'matrix', 'links', 'scoring'}
+    if retry_step and retry_step not in allowed_steps:
+        return jsonify({
+            'success': False,
+            'message': 'retry_step 只能是 matrix、links 或 scoring',
+        }), 400
+
     steps = {}
     try:
-        r_matrix = _run_matrix_sync('merge')
-        steps['matrix'] = r_matrix
-        if not r_matrix.get('success'):
-            return jsonify({'success': False, 'message': r_matrix.get('message', 'matrix sync failed'), 'steps': steps}), 500
-
-        r_links = _run_sync_kb_links()
-        steps['links'] = r_links
-        if not r_links.get('success'):
-            return jsonify({'success': False, 'message': r_links.get('message', 'links sync failed'), 'steps': steps}), 500
-
-        r_scores = _run_scoring_sync()
-        steps['scoring'] = r_scores
-        if not r_scores.get('success'):
-            return jsonify({'success': False, 'message': r_scores.get('message', 'scoring sync failed'), 'steps': steps}), 500
-
-        steps['governance'] = {
-            'note': '治理「月度召回」数据仍通过治理页 Excel 导入；评分表已随上一步同步，治理页展示会关联最新快照。'
+        sync_functions = {
+            'matrix': lambda: _run_matrix_sync('merge'),
+            'links': _run_sync_kb_links,
+            'scoring': _run_scoring_sync,
         }
+        requested_steps = [retry_step] if retry_step else ['matrix', 'links', 'scoring']
+        for step_name in requested_steps:
+            try:
+                result = sync_functions[step_name]()
+            except Exception as exc:
+                result = {'success': False, 'message': str(exc)}
+            steps[step_name] = result
+            if not result.get('success'):
+                label = {'matrix': 'matrix sync failed', 'links': 'links sync failed', 'scoring': 'scoring sync failed'}[step_name]
+                return jsonify({
+                    'success': False,
+                    'failed_step': step_name,
+                    'message': result.get('message', label),
+                    'steps': steps,
+                }), 500
+
+        if not retry_step:
+            steps['governance'] = {
+                'note': '治理「月度召回」数据仍通过治理页 Excel 导入；评分表已随上一步同步，治理页展示会关联最新快照。'
+            }
         return jsonify({
             'success': True,
-            'message': '已同步：矩阵、多媒体预览、评分；治理说明见 steps.governance',
+            'message': f'已完成单独重试：{retry_step}' if retry_step else '已同步：矩阵、多媒体预览、评分；治理说明见 steps.governance',
+            'retried_step': retry_step or None,
             'steps': steps
         })
     except Exception as exc:
@@ -28690,6 +30466,7 @@ def kb_sync_downstream():
         return jsonify({
             'success': False,
             'message': f'一键同步下游失败：{exc}',
+            'failed_step': retry_step or next((name for name, result in steps.items() if not result.get('success')), ''),
             'steps': steps,
         }), 500
 

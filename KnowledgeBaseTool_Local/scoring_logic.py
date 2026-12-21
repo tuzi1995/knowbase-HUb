@@ -127,6 +127,9 @@ def _config_path(env_name, filename):
     if configured:
         path = os.path.expanduser(configured)
         return os.path.abspath(path if os.path.isabs(path) else os.path.join(_CONFIG_DIR, path))
+    from production_runtime import production_enabled
+    if production_enabled():
+        return os.path.join(_CONFIG_DIR, filename)
     external_path = os.path.join(_CONFIG_DIR, filename)
     if os.path.exists(external_path):
         return external_path

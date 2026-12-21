@@ -1699,15 +1699,18 @@ let kbCompareState = {
     missingIds: [],
     rows: [],
     fieldSummaries: [],
+    summaryMode: 'diff',
     activeFieldKey: '',
     baseRowId: '',
     fieldChoices: {},
+    additionalProductModels: [],
     mergeDraft: null,
     importCollapsed: false,
     source: 'manual',
     loading: false,
     aiMerge: createKBCompareAIState(),
     submittingDraft: false,
+    deletingId: '',
     selectedDraftFields: null,
     selectedDraftDeletes: null,
     submitResult: null
@@ -6672,17 +6675,111 @@ function smToggleCellExpand(key, e) {
     cell.classList.toggle('is-overflow', expanded || content.scrollHeight > content.clientHeight + 2);
 }
 
+let smOtherInfoModalIdx = null;
+let smOtherInfoModalEventsBound = false;
+
+function smEnsureOtherInfoModalEvents() {
+    if (smOtherInfoModalEventsBound) return;
+    smOtherInfoModalEventsBound = true;
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && smOtherInfoModalIdx !== null) smCloseOtherInfoModal();
+    });
+    const modal = document.getElementById('smOtherInfoModal');
+    if (modal) {
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) smCloseOtherInfoModal();
+        });
+    }
+}
+
 function smToggleOtherInfo(idx, e) {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
     const i = Number(idx);
     if (!Number.isFinite(i)) return;
-    if (smWorkbenchOtherInfoOpen.has(i)) {
-        smWorkbenchOtherInfoOpen.delete(i);
-        smRenderWorkbench();
-        return;
+    smOpenOtherInfoModal(i);
+}
+
+function smOpenOtherInfoModal(idx) {
+    const row = smWorkbenchRows?.[idx];
+    const modal = document.getElementById('smOtherInfoModal');
+    if (!row || !modal) return;
+    smEnsureOtherInfoModalEvents();
+    smOtherInfoModalIdx = idx;
+    smRenderOtherInfoModal();
+    modal.style.display = 'block';
+    if (!row.other_info_loaded) {
+        smEnsureRowOtherInfoLoaded(idx).finally(() => {
+            if (smOtherInfoModalIdx === idx) smRenderOtherInfoModal();
+        });
     }
-    smWorkbenchOtherInfoOpen.add(i);
-    smEnsureRowOtherInfoLoaded(i).finally(() => smRenderWorkbench());
+}
+
+function smCloseOtherInfoModal() {
+    const wasOpen = smOtherInfoModalIdx !== null;
+    smOtherInfoModalIdx = null;
+    const modal = document.getElementById('smOtherInfoModal');
+    if (modal) modal.style.display = 'none';
+    // 编辑可能改变了行的人工复核状态，关闭时同步刷新表格
+    if (wasOpen && typeof smRenderWorkbench === 'function') smRenderWorkbench();
+}
+
+function smRenderOtherInfoModal() {
+    const idx = smOtherInfoModalIdx;
+    const bodyEl = document.getElementById('smOtherInfoModalBody');
+    const titleEl = document.getElementById('smOtherInfoModalTitle');
+    if (idx === null || idx === undefined || !bodyEl) return;
+    const row = smWorkbenchRows?.[idx];
+    if (!row) return;
+
+    const faq = row.faq || {};
+    const match = row.match || {};
+    const otherInfo = row.other_info && typeof row.other_info === 'object' ? row.other_info : {};
+    const rowNum = faq.row_number !== undefined && faq.row_number !== null ? `第 ${escapeHtml(String(faq.row_number))} 行` : `条目 ${idx + 1}`;
+    const modelText = String(faq.models_text || '').trim();
+    const kbIdText = String(match.kb_id || '').trim();
+    const titleParts = [rowNum];
+    if (modelText && modelText !== '未指定') titleParts.push(escapeHtml(modelText));
+    if (kbIdText) titleParts.push(`ID ${escapeHtml(kbIdText)}`);
+    if (titleEl) titleEl.textContent = `其他信息 ｜ ${titleParts.join(' · ')}`;
+
+    const loadingTip = row.other_info_loaded
+        ? ''
+        : '<div class="sm-otherinfo-loading">正在从知识库加载完整信息…</div>';
+
+    const inputField = (field, label) => `
+        <div class="sm-otherinfo-row">
+            <label class="form-label">${label}</label>
+            <input class="form-control" style="height: 34px;" value="${escapeHtml(String(otherInfo[field] ?? ''))}" oninput="smEditOtherInfo(${idx}, '${field}', this.value)">
+        </div>`;
+    const textField = (field, label, rows = 3) => `
+        <div class="sm-otherinfo-row">
+            <label class="form-label">${label}</label>
+            <textarea rows="${rows}" class="form-control" oninput="smEditOtherInfo(${idx}, '${field}', this.value)">${escapeHtml(String(otherInfo[field] ?? ''))}</textarea>
+        </div>`;
+
+    bodyEl.innerHTML = `
+        ${loadingTip}
+        <div class="sm-otherinfo-modal-section">基础信息</div>
+        <div class="sm-otherinfo-grid">
+            ${inputField('product_name', '产品型号')}
+            ${inputField('product_category_name', '产品分类')}
+            ${inputField('question_type', '问题类型')}
+            ${inputField('if_bm25', 'BM25索引')}
+        </div>
+        <div class="sm-otherinfo-modal-section">扩展信息</div>
+        <div class="sm-otherinfo-grid sm-otherinfo-grid-textarea">
+            ${textField('similar_questions', '相似问题')}
+            ${textField('keyword_list', '关键词')}
+            ${textField('image_urls', '图片链接', 2)}
+            ${textField('video_urls', '视频链接', 2)}
+            ${textField('file_urls', '文件链接', 2)}
+            ${inputField('link_type', '外链类型')}
+        </div>
+        <div class="sm-otherinfo-row" style="margin-top: 12px;">
+            <label class="form-label">外部链接</label>
+            <textarea rows="2" class="form-control" oninput="smEditOtherInfo(${idx}, 'link_url', this.value)">${escapeHtml(String(otherInfo.link_url ?? ''))}</textarea>
+        </div>
+    `;
 }
 
 function smEditOtherInfo(idx, field, value) {
@@ -7061,56 +7158,7 @@ function smRenderWorkbench() {
                 </td>
                 <td>
                     <div class="sm-otherinfo">
-                        <button type="button" class="action-btn sm-mini-btn" onclick="smToggleOtherInfo(${idx}, event)">其他信息</button>
-                        <div class="sm-otherinfo-panel" style="${smWorkbenchOtherInfoOpen.has(idx) ? '' : 'display:none;'}">
-                            <div class="sm-otherinfo-row">
-                                <label class="form-label">产品型号</label>
-                                <input class="form-control" style="height: 34px;" value="${escapeHtml(String(otherInfo.product_name ?? ''))}" oninput="smEditOtherInfo(${idx}, 'product_name', this.value)">
-                            </div>
-                            <div class="sm-otherinfo-row">
-                                <label class="form-label">产品分类</label>
-                                <input class="form-control" style="height: 34px;" value="${escapeHtml(String(otherInfo.product_category_name ?? ''))}" oninput="smEditOtherInfo(${idx}, 'product_category_name', this.value)">
-                            </div>
-                            <div class="sm-otherinfo-row">
-                                <label class="form-label">问题类型</label>
-                                <input class="form-control" style="height: 34px;" value="${escapeHtml(String(otherInfo.question_type ?? ''))}" oninput="smEditOtherInfo(${idx}, 'question_type', this.value)">
-                            </div>
-                            <div class="sm-otherinfo-row">
-                                <label class="form-label">BM25索引</label>
-                                <input class="form-control" style="height: 34px;" value="${escapeHtml(String(otherInfo.if_bm25 ?? ''))}" oninput="smEditOtherInfo(${idx}, 'if_bm25', this.value)">
-                            </div>
-                            <details class="sm-otherinfo-details">
-                                <summary style="padding: 12px; cursor: pointer; font-weight: 600; color: #666; user-select: none; background: #fcfcfc; border-radius: 8px;">更多扩展信息 (相似问题、关键词、JSON数据)</summary>
-                                <div class="sm-otherinfo-row" style="margin-top: 10px;">
-                                    <label class="form-label">相似问题</label>
-                                    <textarea rows="3" class="form-control" oninput="smEditOtherInfo(${idx}, 'similar_questions', this.value)">${escapeHtml(String(otherInfo.similar_questions ?? ''))}</textarea>
-                                </div>
-                                <div class="sm-otherinfo-row">
-                                    <label class="form-label">关键词</label>
-                                    <textarea rows="3" class="form-control" oninput="smEditOtherInfo(${idx}, 'keyword_list', this.value)">${escapeHtml(String(otherInfo.keyword_list ?? ''))}</textarea>
-                                </div>
-                                <div class="sm-otherinfo-row">
-                                    <label class="form-label">图片链接</label>
-                                    <textarea rows="3" class="form-control" oninput="smEditOtherInfo(${idx}, 'image_urls', this.value)">${escapeHtml(String(otherInfo.image_urls ?? ''))}</textarea>
-                                </div>
-                                <div class="sm-otherinfo-row">
-                                    <label class="form-label">视频链接</label>
-                                    <textarea rows="3" class="form-control" oninput="smEditOtherInfo(${idx}, 'video_urls', this.value)">${escapeHtml(String(otherInfo.video_urls ?? ''))}</textarea>
-                                </div>
-                                <div class="sm-otherinfo-row">
-                                    <label class="form-label">文件链接</label>
-                                    <textarea rows="3" class="form-control" oninput="smEditOtherInfo(${idx}, 'file_urls', this.value)">${escapeHtml(String(otherInfo.file_urls ?? ''))}</textarea>
-                                </div>
-                                <div class="sm-otherinfo-row">
-                                    <label class="form-label">外链类型</label>
-                                    <input class="form-control" style="height: 34px;" value="${escapeHtml(String(otherInfo.link_type ?? ''))}" oninput="smEditOtherInfo(${idx}, 'link_type', this.value)">
-                                </div>
-                                <div class="sm-otherinfo-row">
-                                    <label class="form-label">外部链接</label>
-                                    <textarea rows="2" class="form-control" oninput="smEditOtherInfo(${idx}, 'link_url', this.value)">${escapeHtml(String(otherInfo.link_url ?? ''))}</textarea>
-                                </div>
-                            </details>
-                        </div>
+                        <button type="button" class="action-btn sm-mini-btn sm-otherinfo-btn" title="查看 / 编辑该条目的其他信息" onclick="smToggleOtherInfo(${idx}, event)">ℹ️ 其他信息</button>
                     </div>
                 </td>
                 <td>
@@ -9044,10 +9092,11 @@ let govMonthsLoaded = false;
 let govLastDataKey = '';
 let govLastDashboardKey = '';
 let govCurrentPage = 1;
-let govPageSize = 50;
+let govPageSize = 20;
 let govSortBy = 'recall_count';
 let govSortDir = 'desc';
 let selectedGovRows = new Set();
+let govFilterValidationError = '';
 let currentGovMonths = []; // Store currently displayed months
 let currentGovSummary = {}; // Store summary data
 let govAdvancedConditions = {}; // { [month]: { recallMin, recallMax, validMin, validMax } }
@@ -9066,6 +9115,15 @@ function _govParseNumber(value) {
     if (value === '' || value === null || value === undefined) return null;
     const n = Number(value);
     return Number.isFinite(n) ? n : null;
+}
+
+function _govReadCountFilter(value, label) {
+    const raw = String(value ?? '').trim();
+    if (!raw) return { value: null, error: '' };
+    if (!/^\d+$/.test(raw)) return { value: null, error: `${label}只能填写非负整数` };
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed)) return { value: null, error: `${label}超出可处理范围` };
+    return { value: parsed, error: '' };
 }
 
 function _govFormatInteger(value) {
@@ -9264,10 +9322,24 @@ function _getFilteredGovData() {
 
     const filterId = document.getElementById('govFilterId')?.value.toLowerCase();
     const filterQ = document.getElementById('govFilterQuestion')?.value.toLowerCase();
-    const filterRecallMin = _govParseNumber(document.getElementById('govFilterRecallMin')?.value);
-    const filterRecallMax = _govParseNumber(document.getElementById('govFilterRecallMax')?.value);
-    const filterValidRecallMin = _govParseNumber(document.getElementById('govFilterValidRecallMin')?.value);
-    const filterValidRecallMax = _govParseNumber(document.getElementById('govFilterValidRecallMax')?.value);
+    const countFilters = [
+        ['govFilterRecallMin', '召回次数最小值'],
+        ['govFilterRecallMax', '召回次数最大值'],
+        ['govFilterValidRecallMin', '有效召回次数最小值'],
+        ['govFilterValidRecallMax', '有效召回次数最大值'],
+    ].map(([id, label]) => _govReadCountFilter(document.getElementById(id)?.value, label));
+    const invalidCountFilter = countFilters.find(item => item.error);
+    if (invalidCountFilter) {
+        govFilterValidationError = invalidCountFilter.error;
+        return [];
+    }
+    const [filterRecallMin, filterRecallMax, filterValidRecallMin, filterValidRecallMax] = countFilters.map(item => item.value);
+    if ((filterRecallMin !== null && filterRecallMax !== null && filterRecallMin > filterRecallMax)
+        || (filterValidRecallMin !== null && filterValidRecallMax !== null && filterValidRecallMin > filterValidRecallMax)) {
+        govFilterValidationError = '次数范围最小值不能大于最大值';
+        return [];
+    }
+    govFilterValidationError = '';
     const filterStatus = document.getElementById('govFilterStatus')?.value;
     const condMonths = _govGetActiveAdvancedMonths();
 
@@ -9350,9 +9422,9 @@ function _govGetSortValue(item, sortKey) {
 
         if (metric === 'recall_count') return m.recall;
         if (metric === 'valid_recall_count') return m.valid;
-        if (metric === 'recall_ratio') return monthTotalRecall > 0 ? (m.recall / monthTotalRecall) : 0;
-        if (metric === 'valid_recall_ratio') return monthTotalValid > 0 ? (m.valid / monthTotalValid) : 0;
-        if (metric === 'valid_rate') return m.recall > 0 ? (m.valid / m.recall) : 0;
+        if (metric === 'recall_ratio') return monthTotalRecall > 0 ? (m.recall / monthTotalRecall) : null;
+        if (metric === 'valid_recall_ratio') return monthTotalValid > 0 ? (m.valid / monthTotalValid) : null;
+        if (metric === 'valid_rate') return m.recall > 0 ? (m.valid / m.recall) : null;
         return null;
     }
 
@@ -9361,9 +9433,9 @@ function _govGetSortValue(item, sortKey) {
         const sumSummary = _govGetSummaryTotalsForSelectedMonths();
         if (sortKey === 'recall_count') return totals.recall;
         if (sortKey === 'valid_recall_count') return totals.valid;
-        if (sortKey === 'recall_ratio') return sumSummary.recall > 0 ? (totals.recall / sumSummary.recall) : 0;
-        if (sortKey === 'valid_recall_ratio') return sumSummary.valid > 0 ? (totals.valid / sumSummary.valid) : 0;
-        if (sortKey === 'valid_rate') return totals.recall > 0 ? (totals.valid / totals.recall) : 0;
+        if (sortKey === 'recall_ratio') return sumSummary.recall > 0 ? (totals.recall / sumSummary.recall) : null;
+        if (sortKey === 'valid_recall_ratio') return sumSummary.valid > 0 ? (totals.valid / sumSummary.valid) : null;
+        if (sortKey === 'valid_rate') return totals.recall > 0 ? (totals.valid / totals.recall) : null;
     }
 
     if (sortKey.startsWith('weighted_')) {
@@ -9513,11 +9585,19 @@ async function loadGovernanceData(options = {}) {
         return;
     }
 
+    if (endMonth && endMonth < startMonth) {
+        alert('结束月份不能早于起始月份');
+        return;
+    }
+
+    const nextDataKey = `/governance/data?month=${startMonth}&end_month=${endMonth || ''}`;
+    if (govLastDataKey && govLastDataKey !== nextDataKey) selectedGovRows.clear();
+
     const tbody = document.getElementById('govTableBody');
     if (tbody) tbody.innerHTML = '<tr><td colspan="9" class="empty-message">加载中...</td></tr>';
 
     try {
-        const url = `/governance/data?month=${startMonth}&end_month=${endMonth || ''}`;
+        const url = nextDataKey;
         if (options.reuse && govLastDataKey === url && Array.isArray(govData)) {
             renderGovSummaryPanel();
             renderGovTable();
@@ -9646,7 +9726,7 @@ function _govComputeDashboardMetrics(data, months, summary) {
         monthCount: statMonths.length,
         totalRecall,
         totalValid,
-        overallValidRate: totalRecall > 0 ? totalValid / totalRecall : 0,
+        overallValidRate: totalRecall > 0 ? totalValid / totalRecall : null,
         totalWeight,
         avgRecall: totalWeight > 0 ? totalRecall / totalWeight : null,
         avgValidRecall: totalWeight > 0 ? totalValid / totalWeight : null,
@@ -9735,7 +9815,7 @@ function _govDashboardCardHtml(title, value, options = {}) {
 }
 
 function _govSummaryRowsCardHtml(title, totalRecall, totalValid, options = {}) {
-    const validRate = totalRecall > 0 ? totalValid / totalRecall : 0;
+    const validRate = totalRecall > 0 ? totalValid / totalRecall : null;
     const recallLabel = options.isTotal ? '总召回' : '召回';
     const validLabel = options.isTotal ? '总有效' : '有效';
     return `
@@ -10042,7 +10122,7 @@ function renderGovTable() {
     if (pageData.length === 0) {
          // Calculate colspan: 3 (fixed) + months * 5 + 5 (weighted summary) + 1 (status)
          const totalCols = 3 + (currentGovMonths.length * 5) + 5 + 1;
-         tbody.innerHTML = `<tr><td colspan="${totalCols + 1}" class="empty-message">暂无数据</td></tr>`;
+         tbody.innerHTML = `<tr><td colspan="${totalCols + 1}" class="empty-message">${escapeHtml(govFilterValidationError || '暂无数据')}</td></tr>`;
          document.getElementById('govPageInfo').innerText = '共 0 条';
          document.getElementById('prevGovPageBtn').disabled = true;
          document.getElementById('nextGovPageBtn').disabled = true;
@@ -10080,9 +10160,9 @@ function renderGovTable() {
             const monthTotalRecall = currentGovSummary[month]?.total_recall || 0;
             const monthTotalValid = currentGovSummary[month]?.total_valid || 0;
 
-            const recallRatio = monthTotalRecall > 0 ? ((recall / monthTotalRecall) * 100).toFixed(2) + '%' : '0.00%';
-            const validRecallRatio = monthTotalValid > 0 ? ((valid / monthTotalValid) * 100).toFixed(2) + '%' : '0.00%';
-            const validRate = recall > 0 ? ((valid / recall) * 100).toFixed(2) + '%' : '0.00%';
+            const recallRatio = monthTotalRecall > 0 ? ((recall / monthTotalRecall) * 100).toFixed(2) + '%' : '-';
+            const validRecallRatio = monthTotalValid > 0 ? ((valid / monthTotalValid) * 100).toFixed(2) + '%' : '-';
+            const validRate = recall > 0 ? ((valid / recall) * 100).toFixed(2) + '%' : '-';
 
             tr.innerHTML += `
                 <td class="text-center">${recall}</td>
@@ -10245,13 +10325,25 @@ function applyGovAdvancedConditions() {
         const recallMaxInput = tbody.querySelector(`.gov-adv-recall-max[data-month="${month}"]`);
         const validMinInput = tbody.querySelector(`.gov-adv-valid-min[data-month="${month}"]`);
         const validMaxInput = tbody.querySelector(`.gov-adv-valid-max[data-month="${month}"]`);
-        const c = {
-            recallMin: _govParseNumber(recallMinInput?.value ?? ''),
-            recallMax: _govParseNumber(recallMaxInput?.value ?? ''),
-            validMin: _govParseNumber(validMinInput?.value ?? ''),
-            validMax: _govParseNumber(validMaxInput?.value ?? '')
-        };
-        if (c.recallMin !== null || c.recallMax !== null || c.validMin !== null || c.validMax !== null) {
+        const values = [
+            _govReadCountFilter(recallMinInput?.value ?? '', `${month} 召回次数最小值`),
+            _govReadCountFilter(recallMaxInput?.value ?? '', `${month} 召回次数最大值`),
+            _govReadCountFilter(validMinInput?.value ?? '', `${month} 有效召回次数最小值`),
+            _govReadCountFilter(validMaxInput?.value ?? '', `${month} 有效召回次数最大值`),
+        ];
+        const invalid = values.find(item => item.error);
+        if (invalid) {
+            alert(invalid.error);
+            return;
+        }
+        const [recallMin, recallMax, validMin, validMax] = values.map(item => item.value);
+        if ((recallMin !== null && recallMax !== null && recallMin > recallMax)
+            || (validMin !== null && validMax !== null && validMin > validMax)) {
+            alert(`${month} 次数范围的最小值不能大于最大值`);
+            return;
+        }
+        const c = { recallMin, recallMax, validMin, validMax };
+        if (recallMin !== null || recallMax !== null || validMin !== null || validMax !== null) {
             next[month] = c;
         }
     });
@@ -11575,6 +11667,7 @@ let modTotal = 0;
 let currentModifications = [];
 let selectedModifications = new Set();
 let modDupOnly = false;
+let modLoadRequestId = 0;
 let modSortBy = '';
 let modSortDir = 'asc';
 let modAutoRefreshTimer = null;
@@ -11610,33 +11703,43 @@ function getModDuplicateIdSet(rows = []) {
     return new Set(Object.keys(counts).filter((id) => counts[id] >= 2));
 }
 
-function getRenderedModificationsRows() {
-    let rows = Array.isArray(currentModifications) ? currentModifications.slice() : [];
+function filterDuplicateModifications(rows) {
     const duplicateIds = getModDuplicateIdSet(rows);
-    if (modDupOnly && rows.length > 0) {
-        rows = rows.filter((item) => {
-            const id = String(item?.question_wiki_id || item?.kb_id || '').trim();
-            return id && duplicateIds.has(id);
-        });
-        rows.sort((a, b) => {
-            const idA = String(a?.question_wiki_id || a?.kb_id || '').trim();
-            const idB = String(b?.question_wiki_id || b?.kb_id || '').trim();
-            if (idA !== idB) return idA.localeCompare(idB);
-            const timeA = new Date(a?.modification_time || a?.modify_time || 0).getTime();
-            const timeB = new Date(b?.modification_time || b?.modify_time || 0).getTime();
-            return timeB - timeA;
-        });
-    }
-    return { rows, duplicateIds };
+    return rows.filter((item) => {
+        const id = String(item?.question_wiki_id || item?.kb_id || '').trim();
+        return id && duplicateIds.has(id);
+    }).sort((a, b) => {
+        const idA = String(a?.question_wiki_id || a?.kb_id || '').trim();
+        const idB = String(b?.question_wiki_id || b?.kb_id || '').trim();
+        if (idA !== idB) return idA.localeCompare(idB);
+        const timeA = new Date(a?.modification_time || a?.modify_time || 0).getTime();
+        const timeB = new Date(b?.modification_time || b?.modify_time || 0).getTime();
+        return timeB - timeA;
+    });
+}
+
+function getRenderedModificationsRows() {
+    const start = (modCurrentPage - 1) * modPageSize;
+    const rows = modDupOnly ? currentModifications.slice(start, start + modPageSize) : currentModifications;
+    // 重复编号可能跨页，标记依据筛选后的所有记录。
+    return { rows, duplicateIds: getModDuplicateIdSet(currentModifications) };
+}
+
+function getModTotalPages() {
+    return Math.max(1, Math.ceil(modTotal / modPageSize));
+}
+
+function getModPageInfo() {
+    const totalLabel = modDupOnly ? `重复记录 ${modTotal} 条` : `共 ${modTotal} 条`;
+    return `第 ${Math.min(modCurrentPage, getModTotalPages())} / ${getModTotalPages()} 页，${totalLabel}`;
 }
 
 function updateModSummary() {
     const { rows, duplicateIds } = getRenderedModificationsRows();
-    const duplicateRowCount = rows.filter((item) => {
+    const duplicateRowCount = modDupOnly ? modTotal : rows.filter((item) => {
         const id = String(item?.question_wiki_id || item?.kb_id || '').trim();
         return id && duplicateIds.has(id);
     }).length;
-    const totalPages = modDupOnly ? 1 : Math.max(1, Math.ceil((modTotal || 0) / Math.max(modPageSize || 1, 1)));
     const selectedCount = selectedModifications.size;
     const activeFilters = [];
     const sortLabelMap = {
@@ -11670,7 +11773,6 @@ function updateModSummary() {
     const sortSummaryEl = document.getElementById('modSortSummary');
     const resultSummaryEl = document.getElementById('modResultSummary');
     const selectionSummaryEl = document.getElementById('modSelectionSummary');
-    const pageJumpInput = document.getElementById('modPageJumpInput');
 
     if (summaryTotalEl) summaryTotalEl.textContent = `${modTotal || 0} 条`;
     if (summaryDupEl) summaryDupEl.textContent = `${duplicateRowCount} 条`;
@@ -11682,17 +11784,9 @@ function updateModSummary() {
             ? `排序：${sortLabelMap[modSortBy] || modSortBy} · ${modSortDir === 'desc' ? '倒序' : '正序'}`
             : '排序：默认顺序';
     }
-    if (resultSummaryEl) {
-        resultSummaryEl.textContent = modDupOnly
-            ? `结果：重复记录 ${rows.length} 条`
-            : `结果：第 ${Math.min(modCurrentPage || 1, totalPages)} / ${totalPages} 页，共 ${modTotal || 0} 条`;
-    }
+    if (resultSummaryEl) resultSummaryEl.textContent = `结果：${getModPageInfo()}`;
     if (selectionSummaryEl) selectionSummaryEl.textContent = `已选 ${selectedCount} 条`;
     updateModArchiveButton();
-    if (pageJumpInput) {
-        pageJumpInput.max = String(totalPages);
-        pageJumpInput.placeholder = modDupOnly ? '1' : `${totalPages}`;
-    }
 }
 
 function kbRenderCompactText(value, placeholder = '-') {
@@ -12246,14 +12340,14 @@ function setModAutoRefreshEnabled(enabled) {
 window.setModAutoRefreshEnabled = setModAutoRefreshEnabled;
 
 async function loadModifications(page = 1) {
+    const requestId = ++modLoadRequestId;
     const tbody = document.getElementById('modTableBody');
     if (tbody) tbody.innerHTML = '<tr><td colspan="20" class="empty-message">加载中...</td></tr>';
 
-    // 读取“仅显示重复 question_wiki_id”开关，若开启则一次性拉取更多数据用于前端判重
-    const dupToggle = document.getElementById('modDupOnlyToggle');
-    modDupOnly = !!(dupToggle && dupToggle.checked);
-    const effectivePage = modDupOnly ? 1 : page;
-    const effectivePageSize = modDupOnly ? 10000 : modPageSize;
+    // 仅重复编号模式先加载候选记录，再筛选重复项并分页。
+    const dupOnly = !!document.getElementById('modDupOnlyToggle')?.checked;
+    const effectivePage = dupOnly ? 1 : page;
+    const effectivePageSize = dupOnly ? 10000 : modPageSize;
 
     const kbId = document.getElementById('modSearchId')?.value || '';
     const product = document.getElementById('modSearchProduct')?.value || '';
@@ -12281,10 +12375,13 @@ async function loadModifications(page = 1) {
 
     try {
         const res = await api(`/kb/modifications?${params.toString()}`);
+        if (requestId !== modLoadRequestId) return;
         if (res.success) {
-            currentModifications = res.data || [];
-            modTotal = res.total || 0;
-            modCurrentPage = effectivePage;
+            modDupOnly = dupOnly;
+            const rows = res.data || [];
+            currentModifications = dupOnly ? filterDuplicateModifications(rows) : rows;
+            modTotal = dupOnly ? currentModifications.length : (res.total || 0);
+            modCurrentPage = dupOnly ? Math.min(getModTotalPages(), Math.max(1, page)) : page;
             selectedModifications.clear();
             renderModificationsTable();
             updateModPagination();
@@ -12294,6 +12391,7 @@ async function loadModifications(page = 1) {
              updateModSummary();
         }
     } catch (e) {
+        if (requestId !== modLoadRequestId) return;
         if (tbody) tbody.innerHTML = `<tr><td colspan="20" class="error-message">加载失败: ${e.message}</td></tr>`;
         updateModSummary();
     }
@@ -12414,11 +12512,8 @@ function renderModificationsTable() {
     if (!tbody) return;
     tbody.innerHTML = '';
 
-    const dupToggle = document.getElementById('modDupOnlyToggle');
-    modDupOnly = !!(dupToggle && dupToggle.checked);
     const { rows, duplicateIds } = getRenderedModificationsRows();
     renderedModifications = rows;
-    if (modDupOnly) modTotal = rows.length;
 
     if (rows.length === 0) {
         renderedModifications = [];
@@ -12903,39 +12998,32 @@ function updateModPagination() {
     const info = document.getElementById('modPageInfo');
     const prev = document.getElementById('prevModPageBtn');
     const next = document.getElementById('nextModPageBtn');
-    const totalPages = modDupOnly ? 1 : Math.max(1, Math.ceil((modTotal || 0) / Math.max(modPageSize || 1, 1)));
-
-    if (modDupOnly) {
-        if (prev) prev.disabled = true;
-        if (next) next.disabled = true;
-    } else {
-        if (prev) prev.disabled = modCurrentPage <= 1;
-        if (next) next.disabled = modCurrentPage * modPageSize >= modTotal;
-    }
-    if (info) {
-        info.innerText = modDupOnly
-            ? `重复记录 ${modTotal} 条`
-            : `第 ${Math.min(modCurrentPage || 1, totalPages)} / ${totalPages} 页，共 ${modTotal || 0} 条`;
+    const totalPages = getModTotalPages();
+    const jumpInput = document.getElementById('modPageJumpInput');
+    if (prev) prev.disabled = modCurrentPage <= 1;
+    if (next) next.disabled = modCurrentPage >= totalPages;
+    if (info) info.innerText = getModPageInfo();
+    if (jumpInput) {
+        jumpInput.max = String(totalPages);
+        jumpInput.value = String(Math.min(modCurrentPage, totalPages));
     }
 }
 
 function changeModPage(offset) {
-    loadModifications(modCurrentPage + offset);
+    return loadModifications(modCurrentPage + offset);
 }
 
 function changeModPageSize() {
-    modPageSize = parseInt(document.getElementById('modPageSizeSelect').value);
-    loadModifications(1);
+    modPageSize = parseInt(document.getElementById('modPageSizeSelect').value, 10);
+    return loadModifications(1);
 }
 
 function jumpModPage() {
-    if (modDupOnly) return;
     const input = document.getElementById('modPageJumpInput');
     if (!input) return;
-    const totalPages = Math.max(1, Math.ceil((modTotal || 0) / Math.max(modPageSize || 1, 1)));
-    const target = Math.min(totalPages, Math.max(1, parseInt(input.value || '1', 10) || 1));
+    const target = Math.min(getModTotalPages(), Math.max(1, parseInt(input.value || '1', 10) || 1));
     input.value = String(target);
-    loadModifications(target);
+    return loadModifications(target);
 }
 window.jumpModPage = jumpModPage;
 
@@ -12954,6 +13042,8 @@ function resetModificationsFilter() {
     if (et) et.value = '';
     const dup = document.getElementById('modDupOnlyToggle');
     if (dup) dup.checked = false;
+    const rangeSnapshot = document.getElementById('modSmartMergeRangeSnapshot');
+    if (rangeSnapshot) rangeSnapshot.checked = false;
     loadModifications(1);
 }
 
@@ -13024,6 +13114,14 @@ window.exportRawModifications = exportRawModifications;
 
 function smartMergeExportModifications() {
     const params = new URLSearchParams(_buildModFilterParams());
+    const rangeSnapshot = document.getElementById('modSmartMergeRangeSnapshot')?.checked;
+    if (rangeSnapshot) {
+        if (!params.get('start_time') && !params.get('end_time')) {
+            showToast('请先设置开始或结束时间，再导出时间范围内的版本', 'warning');
+            return;
+        }
+        params.set('range_snapshot', '1');
+    }
     downloadByUrl(`${API_BASE}/kb/modifications/smart_merge_export?${params.toString()}`, canonicalDownloadName('kb_merge'));
 }
 window.smartMergeExportModifications = smartMergeExportModifications;
@@ -13033,7 +13131,17 @@ async function downloadByUrl(url, fallbackName = '') {
         const resp = await fetch(url, { method: 'GET', credentials: 'include' });
         if (!resp.ok) {
             const text = await resp.text();
-            throw new Error(text || `HTTP ${resp.status}`);
+            let message = text;
+            if ((resp.headers.get('content-type') || '').includes('json')) {
+                message = '';
+                try {
+                    const error = JSON.parse(text);
+                    message = error?.message || error?.error || '';
+                } catch {
+                    // Fall back to the HTTP status for invalid JSON.
+                }
+            }
+            throw new Error(message || `HTTP ${resp.status}`);
         }
         const cd = resp.headers.get('content-disposition') || '';
         let filename = '';
@@ -13055,7 +13163,7 @@ async function downloadByUrl(url, fallbackName = '') {
             try { a.remove(); } catch (e) {}
         }, 1000);
     } catch (e) {
-        showToast('导出失败: ' + (e && e.message ? e.message : String(e)), 'error');
+        showToast('导出失败：' + escapeHtml(e?.message || String(e)), 'error');
     }
 }
 window.downloadByUrl = downloadByUrl;
@@ -14790,6 +14898,7 @@ async function kdRefreshStatus() {
         if (!response?.success) throw new Error(response?.message || '任务状态加载失败');
         kdState.data = response;
         kdRender();
+        if (response.status === 'pending_action') await retryDuplicateCheckCompletion(kdState.taskId);
         if (response.status === 'running') kdSchedulePoll();
     } catch (error) {
         kdSetFormError(error?.message || String(error));
@@ -14822,7 +14931,8 @@ function kdRenderChannels(data) {
         items.push(`<span class="kd-channel is-complete"><i class="fas fa-check"></i>${escapeHtml(KD_CHANNEL_LABELS[channel] || channel)}</span>`);
     });
     failed.forEach(channel => {
-        items.push(`<span class="kd-channel is-failed"><i class="fas fa-exclamation-triangle"></i>${escapeHtml(KD_CHANNEL_LABELS[channel] || channel)}失败</span>`);
+        const label = channel === 'embedding' ? 'Embedding 不可用' : `${KD_CHANNEL_LABELS[channel] || channel}失败`;
+        items.push(`<span class="kd-channel is-failed"><i class="fas fa-exclamation-triangle"></i>${escapeHtml(label)}</span>`);
     });
     return items.length ? items.join('') : '<span class="kd-channel">等待执行召回渠道</span>';
 }
@@ -14891,6 +15001,8 @@ function kdRenderCandidates(data) {
     if (!candidates.length) {
         if (data?.status === 'running') {
             list.innerHTML = '<div class="kd-skeleton"></div><div class="kd-skeleton"></div><div class="kd-skeleton"></div>';
+        } else if (data?.status === 'failed' && data?.failed_stages?.includes('embedding')) {
+            list.innerHTML = `<div class="kd-candidate-empty"><strong>Embedding 不可用</strong><span>${escapeHtml(data.message || '查重已停止，请检查配置后重试。')}</span></div>`;
         } else {
             list.innerHTML = '<div class="kd-candidate-empty"><strong>未发现高相关候选</strong><span>请扩大检索范围或人工确认后再决定是否新增。</span></div>';
         }
@@ -14905,6 +15017,9 @@ function kdRenderCandidates(data) {
         const answer = String(candidate.answer || '');
         const excerpt = answer.length > 180 ? `${answer.slice(0, 180)}…` : answer;
         const models = (candidate.product_names || []).join('、') || '未指定型号';
+        const modelNotice = candidate.model_conflict
+            ? '内容相似，但适用型号不同'
+            : (candidate.model_info_incomplete ? '适用型号信息不完整' : '');
         const channels = (candidate.channels || []).map(channel => KD_CHANNEL_LABELS[channel] || channel).join('、');
         const keywordHits = (candidate.keyword_hits || []).slice(0, 6);
         return `<article class="kd-candidate ${checked ? 'is-selected' : ''}">
@@ -14926,7 +15041,7 @@ function kdRenderCandidates(data) {
             <p class="kd-candidate-answer">${escapeHtml(excerpt || '暂无答案')}</p>
             <div class="kd-candidate-models">
                 <span class="kd-candidate-models-label">适用型号</span>
-                <span class="kd-candidate-models-value">${escapeHtml(models)}</span>
+                <span class="kd-candidate-models-value">${escapeHtml(models)}${modelNotice ? ` · ${escapeHtml(modelNotice)}` : ''}</span>
             </div>
             <div class="kd-candidate-evidence">
                 <span>${keywordHits.length ? `命中：${escapeHtml(keywordHits.join('、'))}` : '无明确关键词命中'}</span>
@@ -15043,7 +15158,21 @@ function kdRender() {
     const decision = document.getElementById('kdDecision');
     const note = document.getElementById('kdDecisionNote');
     const reviewStatus = document.getElementById('kdReviewStatus');
-    if (decision && data.human_decision) decision.value = data.human_decision;
+    if (decision && data.human_decision) {
+        decision.value = data.human_decision;
+    } else if (decision && data.status !== 'running' && decision.dataset.defaultTaskId !== data.task_id) {
+        const recommended = String(data.analysis?.recommended_action || '');
+        const inferred = {
+            fully_covered: 'no_add',
+            partially_covered: 'update_existing',
+            collectively_covered: 'compare_merge',
+            unrelated: 'create_new'
+        }[data.analysis?.relationship] || (data.failed_stages?.includes('ai') && !(data.candidates || []).length ? 'create_new' : 'manual_review');
+        decision.value = ['no_add', 'update_existing', 'compare_merge', 'create_new'].includes(recommended)
+            ? recommended
+            : inferred;
+        decision.dataset.defaultTaskId = data.task_id || '';
+    }
     if (note && data.human_note && document.activeElement !== note) note.value = data.human_note;
     if (reviewStatus) reviewStatus.textContent = data.human_decision ? '结论已保存' : '尚未保存';
 }
@@ -15116,10 +15245,85 @@ async function kdSaveDecision() {
         kdState.data.human_decision = decision;
         kdState.data.human_note = note;
         kdState.data.selected_source_ids = Array.from(kdState.selectedIds);
+        if (decision === 'no_add') {
+            kdState.data.status = 'done';
+            kdState.data.stage = 'completed';
+            kdState.data.message = response.message || '已确认无需新增';
+        }
         kdRender();
-        if (typeof showToast === 'function') showToast('人工结论已保存', 'success');
+        if (decision === 'create_new' || decision === 'update_existing') {
+            const selectedIds = Array.from(kdState.selectedIds);
+            if (decision === 'update_existing' && selectedIds.length !== 1) {
+                throw new Error('扩充现有知识时，请只选择一条目标 KB');
+            }
+            if (decision === 'create_new' && selectedIds.length) {
+                throw new Error('新增知识无需选择现有 KB，请清除候选勾选后重试');
+            }
+            if (decision === 'create_new') {
+                await openKBEditModal();
+                const form = document.getElementById('kbEditForm');
+                if (form?.elements?.question) form.elements.question.value = kdState.data.question || '';
+                if (form?.elements?.answer) {
+                    form.elements.answer.value = kdState.data.answer || '';
+                    try { __kbAnswerSetMarkdown(kdState.data.answer || '', { from: 'duplicate-check' }); } catch {}
+                }
+                __kbEditTouched = true;
+                __kbEditRefreshDirtyState();
+                if (typeof showToast === 'function') showToast('新增知识已预填查重问题和答案，请复核后保存', 'info');
+            } else {
+                const candidate = (kdState.data.candidates || []).find(item => String(item.question_wiki_id) === String(selectedIds[0]));
+                if (!candidate) throw new Error('未找到所选目标 KB，请刷新候选后重试');
+                await openKBEditModal(selectedIds[0], { item: candidate });
+                let panel = document.getElementById('kdSupplementPanel');
+                if (!panel) {
+                    panel = document.createElement('section');
+                    panel.id = 'kdSupplementPanel';
+                    panel.className = 'alert alert-info';
+                    document.getElementById('kbEditForm')?.prepend(panel);
+                }
+                if (panel) panel.innerHTML = `<strong>本次查重待补充内容</strong><p><b>问题</b><br>${escapeHtml(kdState.data.question || '')}</p><p><b>答案</b><br>${escapeHtml(kdState.data.answer || '')}</p><p>请结合现有 KB 内容人工补充后保存。</p>`;
+                if (typeof showToast === 'function') showToast('已打开目标知识，并显示本次查重问答', 'info');
+            }
+            document.getElementById('kbEditForm').duplicateCheckContext = {
+                task_id: kdState.taskId, action: decision,
+                target_id: decision === 'update_existing' ? selectedIds[0] : ''
+            };
+            return;
+        }
+        if (decision === 'compare_merge' && kdState.selectedIds.size >= 2) {
+            kdOpenCompare();
+        }
+        if (typeof showToast === 'function') showToast(response.completed ? '人工结论已保存，查重任务已完成' : '人工结论已保存', 'success');
     } catch (error) {
         kdSetFormError(error?.message || String(error));
+    }
+}
+
+async function completeDuplicateCheckAfterSave(wikiId, saveReceipt, taskContext = null) {
+    const form = document.getElementById('kbEditForm');
+    const pending = taskContext || form?.duplicateCheckContext;
+    if (!pending?.task_id || !wikiId || !saveReceipt) return;
+    const receiptKey = 'kb_duplicate_saved_receipt:' + pending.task_id;
+    sessionStorage.setItem(receiptKey, JSON.stringify({ wiki_id: wikiId, receipt: saveReceipt }));
+    const result = await api('/kb/duplicate-check/complete-after-save', 'POST', {
+        task_id: pending.task_id, question_wiki_id: wikiId, save_receipt: saveReceipt
+    });
+    if (!result?.success) throw new Error(result?.message || '查重任务完成状态更新失败');
+    sessionStorage.removeItem(receiptKey);
+    if (form?.duplicateCheckContext?.task_id === pending.task_id) delete form.duplicateCheckContext;
+    if (kdState.taskId === pending.task_id && kdState.data) {
+        kdState.data.status = 'done';
+        kdState.data.stage = 'completed';
+        kdState.data.message = result.message;
+        kdRender();
+    }
+}
+
+async function retryDuplicateCheckCompletion(taskId) {
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem('kb_duplicate_saved_receipt:' + taskId) || 'null'); } catch {}
+    if (saved?.receipt && saved?.wiki_id) {
+        await completeDuplicateCheckAfterSave(saved.wiki_id, saved.receipt, { task_id: taskId });
     }
 }
 
@@ -15133,6 +15337,11 @@ function kdOpenCompare() {
     const input = document.getElementById('kbCompareIdInput');
     if (input) input.value = ids.join('\n');
     kbCompareState.source = 'duplicate_check';
+    kbCompareState.temporaryRecord = {
+        question: kdState.data?.question || '',
+        answer: kdState.data?.answer || '',
+        taskId: kdState.taskId
+    };
     switchTab('kbCompareView');
     setTimeout(() => runKBCompareImport(), 0);
 }
@@ -15400,7 +15609,7 @@ function getKBCompareBaseRow() {
     const rows = kbCompareState.rows || [];
     if (!rows.length) return null;
     const id = String(kbCompareState.baseRowId || '').trim();
-    return rows.find(row => getKBCompareRowId(row) === id) || rows[0];
+    return id ? (rows.find(row => getKBCompareRowId(row) === id) || null) : null;
 }
 
 function ensureKBCompareBaseRow() {
@@ -15410,7 +15619,7 @@ function ensureKBCompareBaseRow() {
         return null;
     }
     const current = getKBCompareBaseRow();
-    kbCompareState.baseRowId = getKBCompareRowId(current);
+    if (!current) kbCompareState.baseRowId = '';
     return current;
 }
 
@@ -15515,6 +15724,12 @@ function buildKBCompareDraftField(field, baseRow) {
         mode = sourceId === baseId ? 'base' : 'fallback';
     }
 
+    if (field.key === 'product_name' && kbCompareState.additionalProductModels?.length) {
+        value = mergeKBCompareProductModels(value, kbCompareState.additionalProductModels).join('\n');
+        displayValue = value;
+        sourceLabel += '，补充缺失型号';
+    }
+
     const baseValue = getKBCompareFieldEditValue(baseRow, field);
     const changed = normalizeKBCompareDraftValue(value, field) !== normalizeKBCompareDraftValue(baseValue, field);
     return {
@@ -15583,7 +15798,7 @@ function buildKBCompareMergeDraft() {
 }
 
 function buildKBCompareAIRecords() {
-    return (kbCompareState.rows || []).map(row => ({
+    const records = (kbCompareState.rows || []).map(row => ({
         question_wiki_id: getKBCompareRowId(row),
         question: row.question || '',
         answer: row.answer || '',
@@ -15595,6 +15810,22 @@ function buildKBCompareAIRecords() {
         link_type: row.link_type || '',
         link_url: row.link_url || ''
     }));
+    const temporary = kbCompareState.temporaryRecord;
+    if (temporary && (temporary.question || temporary.answer)) {
+        records.push({
+            question_wiki_id: '__DUPLICATE_CHECK_INPUT__',
+            question: temporary.question || '',
+            answer: temporary.answer || '',
+            similar_questions: '',
+            product_name: '',
+            product_category_name: '',
+            question_type: '',
+            answer_type: '',
+            link_type: '',
+            link_url: ''
+        });
+    }
+    return records;
 }
 
 function getKBCompareAIFieldValue(key, result) {
@@ -15700,12 +15931,16 @@ function renderKBCompareFrame() {
     if (body) body.classList.toggle('d-none', !!kbCompareState.importCollapsed);
     if (toggleBtn) toggleBtn.textContent = kbCompareState.importCollapsed ? '展开' : '收起';
     if (importMeta) {
-        importMeta.textContent = rows.length
+        const matchedText = rows.length
             ? `已匹配 ${rows.length} 条，未找到 ${missing.length} 条，重复 ${duplicates.length} 条。`
             : '支持换行、逗号、空格、CSV 文本。也可以从知识库管理勾选后跳转带入。';
+        const temporary = kbCompareState.temporaryRecord;
+        importMeta.textContent = temporary
+            ? `${matchedText} 本次新增问题：${temporary.question || ''}；本次新增答案：${temporary.answer || ''}`
+            : matchedText;
     }
     if (runBtn) {
-        runBtn.disabled = !!kbCompareState.loading;
+        runBtn.disabled = !!kbCompareState.loading || !!kbCompareState.deletingId;
         runBtn.textContent = kbCompareState.loading ? '对比中...' : '开始对比';
     }
     if (draftBtn) {
@@ -15736,6 +15971,33 @@ function renderKBCompareSummary() {
 
     if (!rows.length) {
         el.innerHTML = '<div class="kb-compare-empty">暂无对比结果。</div>';
+        return;
+    }
+    const mode = kbCompareState.summaryMode || 'diff';
+    if (mode === 'same') {
+        const fieldKey = document.getElementById('kbCompareSameField')?.value || 'question';
+        const field = KB_COMPARE_FIELDS.find(item => item.key === fieldKey) || KB_COMPARE_FIELDS[0];
+        const groups = new Map();
+        rows.forEach(row => {
+            const norm = getKBCompareFieldNorm(row, field) || '(空值)';
+            if (!groups.has(norm)) groups.set(norm, { display: getKBCompareFieldDisplay(row, field) || '(空值)', rows: [] });
+            groups.get(norm).rows.push(row);
+        });
+        const orderedGroups = Array.from(groups.entries()).map(([key, group]) => ({ key, ...group })).sort((a, b) => b.rows.length - a.rows.length);
+        if (!orderedGroups.some(group => group.key === kbCompareState.activeSameGroupKey)) {
+            kbCompareState.activeSameGroupKey = orderedGroups[0]?.key || '';
+        }
+        el.innerHTML = `<div class="kb-compare-same-groups">${orderedGroups.map((group, index) => {
+            const action = `setKBCompareSameGroup(${kbCompareJsString(group.key)})`;
+            const activeClass = group.key === kbCompareState.activeSameGroupKey ? 'is-active' : '';
+            return `
+            <section class="kb-compare-validation-group kb-compare-summary-row ${activeClass}" onclick="${action}" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();${action}}">
+                <div class="kb-compare-validation-label">${escapeHtml(field.label)} ${index + 1} · ${group.rows.length} 条</div>
+                <div class="kb-compare-question">${escapeHtml(group.display)}</div>
+                <div class="kb-compare-chip-list">${group.rows.map(row => `<span class="kb-compare-id-chip is-found">${escapeHtml(getKBCompareRowId(row))}</span>`).join('')}</div>
+            </section>`;
+        }).join('')}</div>`;
+        if (meta) meta.textContent = `${tableLabel}，按${field.label}分为 ${orderedGroups.length} 组，点击分组查看该组知识内容。`;
         return;
     }
     if (!visible.length) {
@@ -15779,6 +16041,181 @@ function renderKBCompareSummary() {
             </table>
         </div>
     `;
+}
+
+function mergeKBCompareProductModels(value, models) {
+    const items = parseSmartListValue(normalizeProductsListText(value), { splitOnAsciiComma: true });
+    const seen = new Set();
+    return [...items, ...models].map(normalizeMatrixProductName).filter(label => {
+        const key = label.toLowerCase();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+}
+
+function addKBCompareMissingModelsToDraft(models) {
+    if (kbCompareState.submittingDraft || kbCompareState.aiMerge?.status === 'loading') {
+        if (typeof showToast === 'function') showToast('请等待当前生成或提交完成后再补充型号', 'warning');
+        return false;
+    }
+    const draft = kbCompareState.mergeDraft || buildKBCompareMergeDraft();
+    if (!draft) {
+        if (typeof showToast === 'function') showToast('请先明确选择一条主 KB，再补充缺失型号', 'warning');
+        return false;
+    }
+    const field = draft.fields.find(item => item.key === 'product_name');
+    if (!field) return false;
+    const value = mergeKBCompareProductModels(field.value, models).join('\n');
+    kbCompareState.additionalProductModels = mergeKBCompareProductModels(kbCompareState.additionalProductModels || [], models);
+    ensureKBCompareDraftSelection(draft);
+    kbCompareState.selectedDraftFields.add('product_name');
+    kbCompareState.mergeDraft = {
+        ...draft,
+        fields: draft.fields.map(item => item.key === 'product_name' ? {
+            ...item, value, displayValue: value,
+            sourceLabel: '当前草稿，补充缺失型号',
+            changed: normalizeKBCompareDraftValue(value, KB_COMPARE_FIELDS.find(item => item.key === 'product_name'))
+                !== normalizeKBCompareDraftValue(field.baseValue, KB_COMPARE_FIELDS.find(item => item.key === 'product_name'))
+        } : item),
+        digest: { ...draft.digest, product_name: value }
+    };
+    kbCompareState.submitResult = null;
+    renderKBCompareResults();
+    if (typeof showToast === 'function') showToast('已补充到合并草稿，复核后点击“提交到修改记录”一起保存', 'success');
+    return true;
+}
+
+async function openKBCompareMissingModels() {
+    const rows = kbCompareState.rows || [];
+    if (!rows.length) {
+        if (typeof showToast === 'function') showToast('请先完成知识对比', 'warning');
+        return;
+    }
+    try {
+        const [catalogResponse, mappingResponse] = await Promise.all([
+            api('/kb/product_catalog'),
+            api('/model_mappings?include_order=1')
+        ]);
+        const catalog = catalogResponse?.catalog || catalogResponse?.data || catalogResponse || {};
+        const mappings = mappingResponse?.mappings || mappingResponse?.data || mappingResponse || {};
+        const entries = [];
+        Object.entries(catalog).forEach(([name, models]) => {
+            if (Array.isArray(models)) entries.push({ key: `category:${name}`, name, type: '品类', models });
+        });
+        Object.entries(mappings).forEach(([name, models]) => {
+            if (Array.isArray(models)) entries.push({ key: `mapping:${name}`, name, type: '分类映射', models });
+        });
+        const overlay = document.createElement('div');
+        overlay.id = 'kbCompareMissingModelsDialog';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:10050;background:rgba(15,23,42,.55);backdrop-filter:blur(3px);display:grid;place-items:center;padding:20px';
+        const typeStyle = {
+            '品类': 'background:#e0f2fe;color:#0369a1;border:1px solid #bae6fd',
+            '分类映射': 'background:#f3e8ff;color:#7e22ce;border:1px solid #e9d5ff'
+        };
+        const groups = ['品类', '分类映射'].map(type => ({
+            type,
+            items: entries.filter(entry => entry.type === type)
+        })).filter(group => group.items.length);
+        const scopeRow = entry => `
+            <label class="kb-mm-row" data-search-name="${_escapeAttr(entry.name.toLowerCase())}" style="display:flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid #e2e8f0;border-radius:10px;cursor:pointer;transition:background .15s,border-color .15s;" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background=''">
+                <input type="checkbox" data-model-scope="${_escapeAttr(entry.key)}" style="width:16px;height:16px;accent-color:#2563eb;cursor:pointer;flex-shrink:0">
+                <span style="flex:1;min-width:0;font-size:13px;color:#0f172a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${_escapeAttr(entry.name)}">${escapeHtml(entry.name)}</span>
+                <span style="font-size:11px;padding:2px 8px;border-radius:999px;flex-shrink:0;${typeStyle[entry.type] || ''}">${entry.type}</span>
+                <span style="font-size:11px;color:#94a3b8;flex-shrink:0;min-width:52px;text-align:right">${entry.models.length} 个型号</span>
+            </label>`;
+        overlay.innerHTML = `<section style="background:white;border-radius:16px;padding:0;max-width:640px;width:100%;max-height:85vh;display:flex;flex-direction:column;box-shadow:0 24px 60px rgba(15,23,42,.25);overflow:hidden">
+            <header style="padding:18px 24px 14px;border-bottom:1px solid #e2e8f0;background:linear-gradient(180deg,#f8fafc,#fff)">
+                <h3 style="margin:0;font-size:16px;color:#0f172a;display:flex;align-items:center;gap:8px">🔍 查看缺失的型号</h3>
+                <p style="margin:6px 0 0;font-size:12px;color:#64748b">选择一个或多个品类 / 分类映射，与当前对比记录中的型号比较。</p>
+            </header>
+            <div style="padding:12px 24px 0;display:flex;gap:8px;align-items:center">
+                <input type="search" id="kbCompareMissingModelsFilter" placeholder="搜索品类或映射名称…" style="flex:1;padding:7px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;outline:none" onfocus="this.style.borderColor='#2563eb'" onblur="this.style.borderColor='#cbd5e1'">
+                <button type="button" class="action-btn btn-sm" id="kbCompareMissingModelsSelectAll">全选</button>
+                <button type="button" class="action-btn btn-sm" id="kbCompareMissingModelsClear">清空</button>
+            </div>
+            <div id="kbCompareMissingModelsList" style="padding:12px 24px;display:grid;gap:14px;overflow:auto;flex:1;min-height:120px">${groups.map(group => `
+                <div>
+                    <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+                        <span style="font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;${typeStyle[group.type]}">${group.type}</span>
+                        <span style="font-size:11px;color:#94a3b8">${group.items.length} 项</span>
+                        <span style="flex:1;height:1px;background:#e2e8f0"></span>
+                    </div>
+                    <div style="display:grid;gap:6px">${group.items.map(scopeRow).join('')}</div>
+                </div>`).join('') || '<span style="color:#94a3b8;font-size:13px">型号库中没有可选分类</span>'}</div>
+            <footer style="padding:14px 24px;border-top:1px solid #e2e8f0;display:flex;gap:8px;justify-content:flex-end;align-items:center;background:#f8fafc">
+                <span id="kbCompareMissingModelsCount" style="margin-right:auto;font-size:12px;color:#64748b">未选择任何范围</span>
+                <button class="action-btn" onclick="document.getElementById('kbCompareMissingModelsDialog')?.remove()">取消</button>
+                <button class="primary-btn btn-primary-gradient" id="kbCompareMissingModelsRun">查询缺失型号</button>
+            </footer>
+            <div id="kbCompareMissingModelsResult" style="margin:0"></div></section>`;
+        document.body.appendChild(overlay);
+        const updateSelectionCount = () => {
+            const checked = overlay.querySelectorAll('[data-model-scope]:checked').length;
+            const counter = overlay.querySelector('#kbCompareMissingModelsCount');
+            if (counter) counter.textContent = checked ? `已选择 ${checked} 个范围` : '未选择任何范围';
+        };
+        overlay.querySelector('#kbCompareMissingModelsFilter').addEventListener('input', event => {
+            const keyword = event.target.value.trim().toLowerCase();
+            overlay.querySelectorAll('.kb-mm-row').forEach(row => {
+                row.style.display = !keyword || row.dataset.searchName.includes(keyword) ? '' : 'none';
+            });
+        });
+        overlay.querySelector('#kbCompareMissingModelsSelectAll').onclick = () => {
+            overlay.querySelectorAll('[data-model-scope]').forEach(input => {
+                if (input.closest('.kb-mm-row').style.display !== 'none') input.checked = true;
+            });
+            updateSelectionCount();
+        };
+        overlay.querySelector('#kbCompareMissingModelsClear').onclick = () => {
+            overlay.querySelectorAll('[data-model-scope]:checked').forEach(input => { input.checked = false; });
+            updateSelectionCount();
+        };
+        overlay.querySelectorAll('[data-model-scope]').forEach(input => input.addEventListener('change', updateSelectionCount));
+        overlay.querySelector('#kbCompareMissingModelsRun').onclick = () => {
+            const selected = new Set(Array.from(overlay.querySelectorAll('[data-model-scope]:checked')).map(input => input.dataset.modelScope));
+            if (!selected.size) {
+                overlay.querySelector('#kbCompareMissingModelsResult').textContent = '请至少选择一个品类或分类映射。';
+                return;
+            }
+            const expected = new Map();
+            entries.filter(entry => selected.has(entry.key)).forEach(entry => entry.models.forEach(model => {
+                const label = String(model || '').trim();
+                if (label && !expected.has(label.toLowerCase())) expected.set(label.toLowerCase(), label);
+            }));
+            const current = new Set([
+                ...rows.flatMap(row => getKBCompareFieldItems(row, KB_COMPARE_FIELDS.find(field => field.key === 'product_name'))),
+                ...(kbCompareState.additionalProductModels || [])
+            ].map(model => String(model).trim().toLowerCase()).filter(Boolean));
+            const missing = Array.from(expected.entries()).filter(([key]) => !current.has(key)).map(([, label]) => label);
+            const target = overlay.querySelector('#kbCompareMissingModelsResult');
+            target.style.cssText = 'padding:14px 24px 18px;border-top:1px solid #e2e8f0;background:#fff';
+            const headerColor = missing.length ? '#b45309' : '#15803d';
+            const headerBg = missing.length ? '#fffbeb' : '#f0fdf4';
+            target.innerHTML = `<div style="border-radius:10px;padding:12px 14px;background:${headerBg};border:1px solid ${missing.length ? '#fde68a' : '#bbf7d0'}">
+                <strong style="color:${headerColor};font-size:13px">${missing.length ? `⚠ 缺少 ${missing.length} 个型号` : '✓ 没有缺失的型号'}</strong>
+                <div style="margin-top:8px;font-size:12px;color:#475569;max-height:120px;overflow:auto;line-height:1.9">${missing.length
+                    ? missing.map(label => `<span style="display:inline-block;padding:1px 8px;margin:0 4px 4px 0;background:#fff;border:1px solid #fde68a;border-radius:999px;color:#92400e">${escapeHtml(label)}</span>`).join('')
+                    : '所选范围的型号均已出现在当前对比记录或合并草稿中。'}</div>
+            </div>`;
+            if (missing.length) {
+                target.innerHTML += '<p style="margin:10px 0 0;font-size:12px;color:#64748b">补充后将勾选产品型号字段，随合并草稿一起提交到修改记录。</p><div style="display:flex;justify-content:flex-end;margin-top:8px"><button type="button" class="primary-btn btn-primary-gradient" id="kbCompareMissingModelsAdd">一键补充到合并草稿</button></div>';
+                target.querySelector('#kbCompareMissingModelsAdd').onclick = () => {
+                    if (kbCompareState.rows !== rows) {
+                        if (typeof showToast === 'function') showToast('对比记录已变化，请重新查询缺失型号', 'warning');
+                        overlay.remove();
+                        return;
+                    }
+                    if (addKBCompareMissingModelsToDraft(missing)) {
+                        overlay.remove();
+                        document.getElementById('kbCompareMergeDraft')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                };
+            }
+        };
+    } catch (error) {
+        if (typeof showToast === 'function') showToast('加载型号库失败：' + (error?.message || String(error)), 'error');
+    }
 }
 
 function getKBCompareSharedItemMap(field) {
@@ -15845,7 +16282,7 @@ function renderKBCompareTextValue(row, field, baseText) {
 
 function renderKBCompareDraftActionButton() {
     const rows = kbCompareState.rows || [];
-    const disabled = rows.length < 2 || kbCompareState.loading || kbCompareState.aiMerge?.status === 'loading';
+    const disabled = rows.length < 2 || kbCompareState.loading || kbCompareState.deletingId || kbCompareState.aiMerge?.status === 'loading';
     const label = kbCompareState.loading
         ? '对比中...'
         : (kbCompareState.aiMerge?.status === 'loading'
@@ -15857,7 +16294,72 @@ function renderKBCompareDraftActionButton() {
     return `<button type="button" id="kbCompareGenerateDraftBtn" class="primary-btn btn-primary-gradient kb-compare-generate-draft-btn" onclick="generateKBCompareMergeDraft()" ${disabled ? 'disabled' : ''} title="${_escapeAttr(title)}">${escapeHtml(label)}</button>`;
 }
 
+function setKBCompareSameGroup(groupKey) {
+    kbCompareState.activeSameGroupKey = String(groupKey || '');
+    renderKBCompareResults();
+}
+
+function renderKBCompareDeleteButton(row) {
+    const id = getKBCompareRowId(row);
+    if (row.review_status === 'deleting') return '<span class="kb-compare-badge is-deleting">删除中</span>';
+    if (!id || kbCompareState.rows.length < 2) return '';
+    const busy = kbCompareState.deletingId || kbCompareState.submittingDraft || kbCompareState.aiMerge?.status === 'loading';
+    return `<button type="button" class="danger-btn btn-sm" onclick="deleteKBCompareRow(${kbCompareJsString(id)})" ${busy ? 'disabled' : ''}>${kbCompareState.deletingId === id ? '提交中…' : '删除此条'}</button>`;
+}
+
+function renderKBCompareSameDetail() {
+    const el = document.getElementById('kbCompareDetail');
+    if (!el) return;
+    const rows = kbCompareState.rows || [];
+    const fieldKey = document.getElementById('kbCompareSameField')?.value || 'question';
+    const field = KB_COMPARE_FIELDS.find(item => item.key === fieldKey) || KB_COMPARE_FIELDS[0];
+    const groups = new Map();
+    rows.forEach(row => {
+        const key = getKBCompareFieldNorm(row, field) || '(空值)';
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(row);
+    });
+    const groupRows = groups.get(kbCompareState.activeSameGroupKey) || [];
+    if (!groupRows.length) {
+        el.innerHTML = '<div class="kb-compare-empty">请选择相同摘要中的分组查看知识内容。</div>';
+        return;
+    }
+    const questionField = KB_COMPARE_FIELDS.find(item => item.key === 'question');
+    const answerField = KB_COMPARE_FIELDS.find(item => item.key === 'answer');
+    const modelField = KB_COMPARE_FIELDS.find(item => item.key === 'product_name');
+    const cards = groupRows.map((row, index) => {
+        const id = getKBCompareRowId(row);
+        const question = getKBCompareFieldDisplay(row, questionField);
+        const answer = getKBCompareFieldDisplay(row, answerField);
+        const models = getKBCompareFieldDisplay(row, modelField);
+        return `
+            <article class="kb-compare-detail-card">
+                <div class="kb-compare-detail-card-head">
+                    <div class="kb-compare-card-main">
+                        <span class="kb-compare-record-kicker">本组记录 ${index + 1}</span>
+                        <div class="kb-compare-card-id-row"><button type="button" class="kb-compare-id-link" onclick="searchKBById(${kbCompareJsString(id)})">${escapeHtml(id)}</button></div>
+                    </div>
+                    <div class="kb-compare-card-actions">${renderKBCompareDeleteButton(row)}</div>
+                </div>
+                <div class="kb-compare-detail-value">
+                    <h4>问题</h4><div class="kb-compare-text-value">${escapeHtml(question || '-')}</div>
+                    <h4>答案</h4><div class="kb-compare-text-value">${escapeHtml(answer || '-')}</div>
+                    <h4>型号</h4><div class="kb-compare-text-value">${escapeHtml(models || '-')}</div>
+                </div>
+            </article>`;
+    }).join('');
+    el.innerHTML = `
+        <div class="kb-compare-detail-head">
+            <div class="kb-compare-detail-main"><h3>相同${escapeHtml(field.label)}的知识内容</h3><p>本组共 ${groupRows.length} 条，展示问题、答案和型号。</p></div>
+        </div>
+        <div class="kb-compare-detail-grid">${cards}</div>`;
+}
+
 function renderKBCompareDetail() {
+    if ((kbCompareState.summaryMode || 'diff') === 'same') {
+        renderKBCompareSameDetail();
+        return;
+    }
     const el = document.getElementById('kbCompareDetail');
     if (!el) return;
     const rows = kbCompareState.rows || [];
@@ -15869,15 +16371,17 @@ function renderKBCompareDetail() {
     const visibleSummaries = getKBCompareVisibleSummaries();
     let field = visibleSummaries.find(s => s.key === kbCompareState.activeFieldKey);
     if (!field) field = visibleSummaries.find(s => s.hasDiff) || visibleSummaries[0];
+    // 完全重复时，默认的“只看差异字段”也要能逐条核对和删除。
+    if (!field) field = kbCompareState.fieldSummaries.find(s => s.key === 'question');
     if (!field) {
         el.innerHTML = '<div class="kb-compare-empty">当前筛选条件下暂无字段可对比。</div>';
         return;
     }
     kbCompareState.activeFieldKey = field.key;
 
-    const baseRow = ensureKBCompareBaseRow() || rows[0];
-    const baseId = getKBCompareRowId(baseRow);
-    const baseText = getKBCompareFieldDisplay(baseRow, field);
+    const baseRow = ensureKBCompareBaseRow();
+    const baseId = baseRow ? getKBCompareRowId(baseRow) : '';
+    const baseText = baseRow ? getKBCompareFieldDisplay(baseRow, field) : '';
     const chosenId = String(kbCompareState.fieldChoices?.[field.key] || '').trim();
     const editable = isKBCompareEditableField(field);
     const cards = rows.map((row, index) => {
@@ -15888,11 +16392,11 @@ function renderKBCompareDetail() {
             : (field.type === 'text'
                 ? renderKBCompareTextValue(row, field, baseText)
                 : `<div class="kb-compare-text-value">${escapeHtml(getKBCompareFieldDisplay(row, field) || '-')}</div>`);
-        const diffClass = getKBCompareFieldNorm(row, field) === getKBCompareFieldNorm(baseRow, field) ? '' : 'is-different';
+        const diffClass = baseRow && getKBCompareFieldNorm(row, field) !== getKBCompareFieldNorm(baseRow, field) ? 'is-different' : '';
         const isBase = id === baseId;
         const isChosen = editable && chosenId === id;
         const isDifferent = !!diffClass;
-        const valueStatus = isBase ? '主记录基准' : (isDifferent ? '与主记录不同' : '与主记录一致');
+        const valueStatus = !baseRow ? '请先选择主记录' : (isBase ? '主记录基准' : (isDifferent ? '与主记录不同' : '与主记录一致'));
         return `
             <article class="kb-compare-detail-card ${diffClass} ${isBase ? 'is-base' : ''} ${isChosen ? 'is-chosen' : ''}">
                 <div class="kb-compare-detail-card-head">
@@ -15909,6 +16413,7 @@ function renderKBCompareDetail() {
                         <span class="kb-compare-value-status ${isDifferent ? 'is-different' : 'is-same'}">${valueStatus}</span>
                         ${isBase ? '' : `<button type="button" class="action-btn btn-sm" onclick="setKBCompareBaseRow(${kbCompareJsString(id)})">设为主记录</button>`}
                         ${editable ? `<button type="button" class="action-btn btn-sm" onclick="setKBCompareFieldChoice(${kbCompareJsString(field.key)}, ${kbCompareJsString(id)})">${isChosen ? '已采用' : '采用此值'}</button>` : ''}
+                        ${renderKBCompareDeleteButton(row)}
                     </div>
                 </div>
                 <div class="kb-compare-detail-value">${valueHtml}</div>
@@ -15932,7 +16437,7 @@ function renderKBCompareDetail() {
         <div class="kb-compare-detail-head">
             <div class="kb-compare-detail-main">
                 <h3>${escapeHtml(field.label)}</h3>
-                <p>${field.hasDiff ? `发现 ${field.distinctCount} 种取值，涉及 ${field.affectedCount}/${rows.length} 条记录。当前主记录：${baseId || '-'}` : `该字段在当前记录中一致。当前主记录：${baseId || '-'}`}</p>
+                <p>${field.hasDiff ? `发现 ${field.distinctCount} 种取值，涉及 ${field.affectedCount}/${rows.length} 条记录。当前主记录：${baseId || '尚未选择'}` : `该字段在当前记录中一致。当前主记录：${baseId || '尚未选择'}`}</p>
                 <div class="kb-compare-field-meta">
                     <span>${escapeHtml(field.group || '字段')}</span>
                     <span>${escapeHtml(decisionHint)}</span>
@@ -16076,7 +16581,7 @@ function ensureKBCompareDraftSelection(draft) {
         : new Set(fieldKeys);
     const currentDeleteSet = kbCompareState.selectedDraftDeletes instanceof Set
         ? kbCompareState.selectedDraftDeletes
-        : new Set(deleteIds);
+        : new Set();
 
     kbCompareState.selectedDraftFields = new Set(fieldKeys.filter(key => currentFieldSet.has(key)));
     kbCompareState.selectedDraftDeletes = new Set(deleteIds.filter(id => currentDeleteSet.has(id)));
@@ -16093,7 +16598,7 @@ function getKBCompareDraftSelection(draft) {
 
 function resetKBCompareDraftSelection(draft) {
     kbCompareState.selectedDraftFields = new Set((draft?.fields || []).map(field => String(field.key || '').trim()).filter(Boolean));
-    kbCompareState.selectedDraftDeletes = new Set((draft?.deleteIds || []).map(id => String(id || '').trim()).filter(Boolean));
+    kbCompareState.selectedDraftDeletes = new Set();
 }
 
 function toggleKBCompareDraftField(fieldKey, checked) {
@@ -16147,6 +16652,10 @@ function renderKBCompareMergeDraft() {
         el.innerHTML = '<div class="kb-compare-empty">生成合并草稿后，将展示要编辑的主 ID、建议删除的 ID 与字段采用值。</div>';
         return;
     }
+    if (rows.length === 1) {
+        el.innerHTML = '<div class="kb-compare-empty">仅剩 1 条已匹配的知识。可补充 ID 后重新对比。</div>';
+        return;
+    }
     if (!draft) {
         el.innerHTML = '<div class="kb-compare-empty">确认主记录与字段采用值后，点击“生成合并草稿”。</div>';
         return;
@@ -16165,7 +16674,7 @@ function renderKBCompareMergeDraft() {
     const someDeletesChecked = selectedDeleteCount > 0 && selectedDeleteCount < draft.deleteIds.length;
     const submitResult = kbCompareState.submitResult;
     const isSubmitting = !!kbCompareState.submittingDraft;
-    const canSubmitDraft = draft.table === 'knowledge_base_v1' && !isSubmitting && (selectedChangedFields.length > 0 || selectedDeleteCount > 0);
+    const canSubmitDraft = draft.table === 'knowledge_base_v1' && !isSubmitting && !kbCompareState.deletingId && (selectedChangedFields.length > 0 || selectedDeleteCount > 0);
     const fieldSelectAllAttrs = [
         allFieldsChecked ? 'checked' : '',
         someFieldsChecked ? 'data-indeterminate="true"' : ''
@@ -16190,7 +16699,7 @@ function renderKBCompareMergeDraft() {
         ? `<div class="kb-compare-draft-warning">以下差异字段当前不会自动填入编辑弹窗：${draft.unsupportedFields.map(f => escapeHtml(f.label)).join('、')}</div>`
         : '';
     const submitStatus = submitResult
-        ? `<div class="kb-compare-draft-status is-${submitResult.success ? 'success' : 'error'}">${escapeHtml(submitResult.message || '')}</div>`
+        ? `<div class="kb-compare-draft-status is-${submitResult.success ? 'success' : 'error'}">${escapeHtml(submitResult.message || '')}${submitResult.conflict ? ' <button type="button" class="btn-ghost" onclick="refreshKBCompareLatest()">拉取最新内容并重新对比</button>' : ''}</div>`
         : `<div class="kb-compare-draft-status">当前选中 ${selectedChangedFields.length} 个字段变更、${selectedDeleteCount} 条删除建议；提交后只把选中项写入修改记录，未选项保留在草稿中继续调整。</div>`;
 
     el.innerHTML = `
@@ -16292,7 +16801,27 @@ function renderKBCompareMergeDraft() {
     });
 }
 
+function setKBCompareSummaryMode(mode) {
+    kbCompareState.summaryMode = mode === 'same' ? 'same' : 'diff';
+    renderKBCompareResults();
+}
+
 function renderKBCompareResults() {
+    const sameMode = (kbCompareState.summaryMode || 'diff') === 'same';
+    const summaryTitle = document.getElementById('kbCompareSummaryTitle');
+    if (summaryTitle) summaryTitle.textContent = sameMode ? '相同摘要' : '差异摘要';
+    const diffButton = document.getElementById('kbCompareDiffModeBtn');
+    const sameButton = document.getElementById('kbCompareSameModeBtn');
+    if (diffButton) {
+        diffButton.classList.toggle('is-active', !sameMode);
+        diffButton.setAttribute('aria-pressed', String(!sameMode));
+    }
+    if (sameButton) {
+        sameButton.classList.toggle('is-active', sameMode);
+        sameButton.setAttribute('aria-pressed', String(sameMode));
+    }
+    const sameFieldSelect = document.getElementById('kbCompareSameField');
+    if (sameFieldSelect) sameFieldSelect.classList.toggle('d-none', !sameMode);
     renderKBCompareFrame();
     renderKBCompareValidation();
     renderKBCompareSummary();
@@ -16329,6 +16858,7 @@ async function fetchKBCompareRows(table, ids) {
 }
 
 async function runKBCompareImport() {
+    if (kbCompareState.deletingId) return;
     const input = document.getElementById('kbCompareIdInput');
     const parsed = parseKBCompareIds(input ? input.value : '');
     if (parsed.ids.length < 2) {
@@ -16342,6 +16872,7 @@ async function runKBCompareImport() {
         ...kbCompareState,
         table,
         ids: parsed.ids,
+        additionalProductModels: [],
         duplicateIds: parsed.duplicates,
         missingIds: [],
         rows: [],
@@ -16361,14 +16892,13 @@ async function runKBCompareImport() {
         const missing = parsed.ids.filter(id => !foundSet.has(id));
         const summaries = buildKBCompareFieldSummaries(rows);
         const firstDiff = summaries.find(s => s.hasDiff && !s.meta) || summaries.find(s => s.hasDiff) || summaries[0];
-        const baseRow = rows[0] || null;
         kbCompareState = {
             ...kbCompareState,
             rows,
             missingIds: missing,
             fieldSummaries: summaries,
             activeFieldKey: firstDiff ? firstDiff.key : '',
-            baseRowId: baseRow ? getKBCompareRowId(baseRow) : '',
+            baseRowId: '',
             fieldChoices: {},
             mergeDraft: null,
             aiMerge: createKBCompareAIState(),
@@ -16423,9 +16953,13 @@ function toggleKBCompareImportCollapsed(force) {
 }
 
 async function generateKBCompareMergeDraft() {
+    if (kbCompareState.deletingId) return;
     const baselineDraft = buildKBCompareMergeDraft();
     if (!baselineDraft) {
-        if (typeof showToast === 'function') showToast('请至少匹配 2 条记录后生成 AI 合并草稿', 'warning');
+        const message = (kbCompareState.rows || []).length >= 2
+            ? '请先明确选择一条主 KB，再生成 AI 合并草稿'
+            : '请至少匹配 2 条记录后生成 AI 合并草稿';
+        if (typeof showToast === 'function') showToast(message, 'warning');
         return;
     }
 
@@ -16484,7 +17018,10 @@ async function generateKBCompareMergeDraft() {
 function useKBCompareRuleMergeDraft() {
     const draft = buildKBCompareMergeDraft();
     if (!draft) {
-        if (typeof showToast === 'function') showToast('请至少匹配 2 条记录后生成规则草稿', 'warning');
+        const message = (kbCompareState.rows || []).length >= 2
+            ? '请先明确选择一条主 KB，再生成规则草稿'
+            : '请至少匹配 2 条记录后生成规则草稿';
+        if (typeof showToast === 'function') showToast(message, 'warning');
         return;
     }
     kbCompareState.mergeDraft = draft;
@@ -16522,34 +17059,14 @@ async function openKBCompareDraftEditor() {
 }
 
 function buildKBCompareSubmitPayload(draft, selectedFields = null) {
-    const baseRow = (kbCompareState.rows || []).find(row => getKBCompareRowId(row) === draft?.editId) || {};
-    const digest = {
-        question_wiki_id: draft?.editId || getKBCompareRowId(baseRow) || '',
-        product_category_name: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'product_category_name')) || '',
-        question_type: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'question_type')) || '',
-        if_bm25: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'if_bm25')) || 'false',
-        question: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'question')) || '',
-        answer: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'answer')) || '',
-        answer_type: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'answer_type')) || '',
-        product_name: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'product_name')) || '',
-        similar_questions: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'similar_questions')) || '',
-        error_list: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'error_list')) || '',
-        keyword_list: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'keyword_list')) || '',
-        image_urls: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'image_urls')) || '',
-        video_urls: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'video_urls')) || '',
-        file_urls: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'file_urls')) || '',
-        link_type: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'link_type')) || '',
-        link_url: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'link_url')) || '',
-        kb_tags_input: getKBCompareFieldEditValue(baseRow, KB_COMPARE_FIELDS.find(f => f.key === 'kb_tags')) || ''
-    };
-    (selectedFields || draft?.fields || []).forEach(field => {
-        if (field?.formField) digest[field.formField] = field.value;
-    });
+    const fields = selectedFields ?? (draft?.fields || []).filter(field => field.changed);
     const payload = {
-        ...digest,
-        question_wiki_id: draft?.editId || digest.question_wiki_id || '',
+        question_wiki_id: draft?.editId || '',
         change_source: getKbActionChangeSource('知识对比')
     };
+    fields.forEach(field => {
+        if (field?.formField) payload[field.formField] = field.value;
+    });
     const listFields = ['similar_questions', 'error_list', 'keyword_list', 'image_urls', 'video_urls', 'file_urls'];
     listFields.forEach(field => {
         if (payload[field] === undefined || payload[field] === null) return;
@@ -16572,28 +17089,76 @@ function buildKBCompareSubmitPayload(draft, selectedFields = null) {
             isUrlList: true
         }).join('\n');
     }
-    if (!payload.if_bm25) payload.if_bm25 = 'false';
-    const selectedTagField = (selectedFields || draft?.fields || []).find(field => field?.key === 'kb_tags');
+    const selectedTagField = fields.find(field => field?.key === 'kb_tags');
     if (selectedTagField) payload.kb_tags = __kbParseTagNames(selectedTagField.value || '');
     delete payload.kb_tags_input;
     return payload;
 }
 
-async function syncKBCompareDraftTags(draft, savedWikiId, selectedFields = null, saveResult = null) {
-    if (saveResult?.tags_saved) return;
-    const tagField = (selectedFields || draft?.fields || []).find(field => field?.key === 'kb_tags');
-    if (!tagField) return;
-    const tagNames = __kbParseTagNames(tagField.value || '');
-    const wikiId = String(savedWikiId || draft?.editId || '').trim();
-    if (!wikiId) return;
-    const res = await api('/kb/item/tags', 'PUT', {
-        libraryType: 'current',
-        question_wiki_id: wikiId,
-        tagNames
-    });
-    if (!res || !res.success) {
-        throw new Error('标签保存失败: ' + (res?.message || '未知错误'));
+function removeKBCompareRow(state, row) {
+    const id = getKBCompareRowId(row);
+    state.rows = state.rows.filter(item => item !== row);
+    state.ids = state.ids.filter(value => value !== id);
+    state.duplicateIds = state.duplicateIds.filter(value => value !== id);
+    state.fieldSummaries = buildKBCompareFieldSummaries(state.rows);
+    if (state.baseRowId === id) state.baseRowId = '';
+    for (const key of Object.keys(state.fieldChoices)) {
+        if (state.fieldChoices[key] === id) delete state.fieldChoices[key];
     }
+    state.mergeDraft = null;
+    state.aiMerge = createKBCompareAIState();
+    state.selectedDraftFields = state.selectedDraftDeletes = null;
+    state.additionalProductModels = [];
+    state.submitResult = null;
+    const input = document.getElementById('kbCompareIdInput');
+    if (input) input.value = state.ids.join('\n');
+}
+
+async function deleteKBCompareRow(id) {
+    const state = kbCompareState;
+    if (state.deletingId || state.submittingDraft || state.aiMerge?.status === 'loading' || state.rows.length < 2) return;
+    const row = state.rows.find(item => getKBCompareRowId(item) === id);
+    if (!row || row.review_status === 'deleting') return;
+
+    const question = String(row.question || '').trim();
+    const preview = question.length > 100 ? question.slice(0, 100) + '…' : question;
+    const draftWarning = state.mergeDraft ? '当前合并草稿将清空。' : '';
+    const confirmed = await showDangerConfirmModal(
+        state.baseRowId === id ? '删除当前主记录' : '删除此条知识',
+        '将 ' + id + (preview ? '「' + preview + '」' : '') + ' 标记为“删除中”并提交到修改记录。其他 KB 保持不变。' + draftWarning,
+        '确认删除'
+    );
+    if (!confirmed || kbCompareState !== state || state.deletingId) return;
+
+    const changeSource = getKbActionChangeSource('知识对比');
+    state.deletingId = id;
+    renderKBCompareResults();
+    let result;
+    try {
+        result = await api('/kb/delete', 'POST', {
+            ids: [id], expected_versions: { [id]: Number(row.content_version ?? 1) }, change_source: changeSource
+        });
+        if (!result?.success) throw new Error(result?.message || '删除未提交');
+    } catch (error) {
+        showToast('删除失败：' + escapeHtml(error.message), 'error');
+        return;
+    } finally {
+        state.deletingId = '';
+        if (kbCompareState === state) {
+            if (result?.success) removeKBCompareRow(state, row);
+            renderKBCompareResults();
+        }
+    }
+    clearKBCache();
+    if (selectedKBRows.delete(id)) {
+        if (!selectedKBRows.size) kbShowSelectedOnly = false;
+        updateKBPreviewSelectedButton();
+    }
+    loadModifications(1);
+    postKbActionEmbedMessage('kb_action_saved', {
+        action: 'delete', kbId: id, kbIds: [id], deleteCount: 1, changeSource
+    });
+    showToast(escapeHtml(id) + (result.newly_marked_count === 0 ? ' 已在删除中，无需重复提交' : ' 的删除已提交到修改记录'), 'success');
 }
 
 async function submitKBCompareMergeDraft() {
@@ -16602,7 +17167,7 @@ async function submitKBCompareMergeDraft() {
         if (typeof showToast === 'function') showToast('请先生成合并草稿', 'warning');
         return;
     }
-    if (kbCompareState.submittingDraft) return;
+    if (kbCompareState.submittingDraft || kbCompareState.deletingId) return;
 
     const selection = getKBCompareDraftSelection(draft);
     const selectedChangedFields = selection.fields.filter(field => field.changed);
@@ -16621,35 +17186,45 @@ async function submitKBCompareMergeDraft() {
     renderKBCompareResults();
 
     try {
-        let saveRes = { success: true, no_change: true, question_wiki_id: draft.editId };
-        let savedWikiId = String(draft.editId || '').trim();
-        if (selectedChangedFields.length > 0) {
-            const savePayload = buildKBCompareSubmitPayload(draft, selectedChangedFields);
-            saveRes = await api('/kb/update', 'POST', savePayload);
-            if (!saveRes || !saveRes.success) {
-                throw new Error(saveRes?.message || saveRes?.error || '主记录保存失败');
-            }
-            savedWikiId = String(saveRes.question_wiki_id || draft.editId || '').trim();
-            await syncKBCompareDraftTags(draft, savedWikiId, selectedChangedFields, saveRes);
+        const expectedVersions = new Map((kbCompareState.rows || []).map(row => [
+            getKBCompareRowId(row), Number.isInteger(Number(row.content_version)) ? Number(row.content_version) : 1
+        ]));
+        const latestRows = await fetchKBCompareRows(
+            draft.table,
+            Array.from(new Set([draft.editId, ...selectedDeleteIds]))
+        );
+        const changedIds = latestRows.filter(row => {
+            const id = getKBCompareRowId(row);
+            const latestVersion = Number.isInteger(Number(row.content_version)) ? Number(row.content_version) : 1;
+            return expectedVersions.has(id) && expectedVersions.get(id) !== latestVersion;
+        }).map(getKBCompareRowId);
+        if (changedIds.length) {
+            const error = new Error(`以下 KB 内容版本已变化：${changedIds.join('、')}。请拉取最新内容后重新对比。`);
+            error.conflict = true;
+            throw error;
         }
-
-        let deleteCount = 0;
-        if (selectedDeleteIds.length > 0) {
-            const deleteRes = await api('/kb/delete', 'POST', {
-                ids: selectedDeleteIds,
-                change_source: getKbActionChangeSource('知识对比')
-            });
-            if (!deleteRes || !deleteRes.success) {
-                throw new Error(deleteRes?.message || deleteRes?.error || '删除建议提交失败');
-            }
-            deleteCount = Number(deleteRes.count || selectedDeleteIds.length || 0);
+        const baseRow = (kbCompareState.rows || []).find(row => getKBCompareRowId(row) === draft.editId) || {};
+        const savePayload = buildKBCompareSubmitPayload(draft, selectedChangedFields);
+        savePayload.base_version = Number.isInteger(Number(baseRow.content_version))
+            ? Number(baseRow.content_version)
+            : 1;
+        savePayload.expected_versions = Object.fromEntries(expectedVersions);
+        savePayload.delete_ids = selectedDeleteIds;
+        savePayload.operation_id = `kb-compare-${crypto.randomUUID()}`;
+        const saveRes = await api('/kb/compare/commit', 'POST', savePayload);
+        if (!saveRes || !saveRes.success) {
+            const error = new Error(saveRes?.message || saveRes?.error || '合并保存失败');
+            error.conflict = !!saveRes?.conflict;
+            throw error;
         }
+        const savedWikiId = String(saveRes.question_wiki_id || draft.editId || '').trim();
+        const deleteCount = Number(saveRes.delete_count || 0);
 
         clearKBCache();
         if (typeof loadModifications === 'function') loadModifications(1);
         kbCompareState.submitResult = {
             success: true,
-            message: `已写入修改记录：主记录 ${savedWikiId} ${saveRes.no_change ? '无字段变化' : '已保存'}，删除建议 ${deleteCount} 条。`
+            message: `已写入修改记录：主记录 ${savedWikiId} ${Number(saveRes.edit_count || 0) ? '已保存' : '无内容变化'}，删除建议 ${deleteCount} 条。`
         };
         if (typeof showToast === 'function') showToast(kbCompareState.submitResult.message, 'success');
         postKbActionEmbedMessage('kb_action_saved', {
@@ -16665,7 +17240,8 @@ async function submitKBCompareMergeDraft() {
         const message = e?.message || String(e);
         kbCompareState.submitResult = {
             success: false,
-            message: `提交失败：${message}`
+            message: `提交失败：${message}`,
+            conflict: !!e?.conflict
         };
         if (typeof showToast === 'function') showToast(kbCompareState.submitResult.message, 'error');
         postKbActionEmbedMessage('error', {
@@ -16680,9 +17256,23 @@ async function submitKBCompareMergeDraft() {
     }
 }
 
+async function refreshKBCompareLatest() {
+    const ids = (kbCompareState.ids || []).slice();
+    if (ids.length < 2) return;
+    const input = document.getElementById('kbCompareIdInput');
+    if (input) input.value = ids.join('\n');
+    kbCompareState.mergeDraft = null;
+    kbCompareState.fieldChoices = {};
+    kbCompareState.selectedDraftFields = null;
+    kbCompareState.selectedDraftDeletes = null;
+    kbCompareState.submitResult = null;
+    await runKBCompareImport();
+}
+
 function clearKBCompareWorkspace() {
     kbCompareState = {
         table: getKBCompareTable(),
+        additionalProductModels: [],
         ids: [],
         duplicateIds: [],
         missingIds: [],
@@ -16694,9 +17284,11 @@ function clearKBCompareWorkspace() {
         mergeDraft: null,
         importCollapsed: false,
         source: 'manual',
+        temporaryRecord: null,
         loading: false,
         aiMerge: createKBCompareAIState(),
         submittingDraft: false,
+        deletingId: '',
         submitResult: null
     };
     const input = document.getElementById('kbCompareIdInput');
@@ -16707,7 +17299,7 @@ function clearKBCompareWorkspace() {
 }
 
 async function handleKBCompareFileImport(file) {
-    if (!file) return;
+    if (!file || kbCompareState.deletingId) return;
     try {
         const form = new FormData();
         form.append('file', file);
@@ -16733,7 +17325,7 @@ async function handleKBCompareFileImport(file) {
             ids,
             duplicateIds,
             missingIds: [],
-            rows: [],
+                rows: [],
             fieldSummaries: [],
             activeFieldKey: '',
             baseRowId: '',
@@ -16799,6 +17391,8 @@ window.toggleKBCompareDraftDelete = toggleKBCompareDraftDelete;
 window.toggleKBCompareDraftFields = toggleKBCompareDraftFields;
 window.toggleKBCompareDraftDeletes = toggleKBCompareDraftDeletes;
 window.submitKBCompareMergeDraft = submitKBCompareMergeDraft;
+window.deleteKBCompareRow = deleteKBCompareRow;
+window.refreshKBCompareLatest = refreshKBCompareLatest;
 window.runKBCompareImport = runKBCompareImport;
 window.clearKBCompareWorkspace = clearKBCompareWorkspace;
 window.handleKBCompareFileImport = handleKBCompareFileImport;
@@ -17594,8 +18188,36 @@ function renderKbImportSyncAction(syncEvent, syncError) {
  * 将当前 V1 一键同步到：机型矩阵(merge)、多媒体 link_previews、评分 kb_scores。
  * 治理月度召回仍须在治理 Tab 导入；评分同步后治理页可关联最新快照。
  */
-async function syncDownstreamFromV1() {
-  if (!await showDangerConfirmModal(
+let downstreamSyncRetryState = null;
+
+const DOWNSTREAM_SYNC_LABELS = {
+  matrix: '机型矩阵',
+  links: '多媒体链接',
+  scoring: '评分数据',
+};
+
+function renderDownstreamSyncRetryButton(stepName, statusText = '已停止后续步骤。') {
+  const status = document.getElementById('syncDownstreamStatus');
+  if (!status || !stepName || !DOWNSTREAM_SYNC_LABELS[stepName]) return;
+  status.textContent = statusText;
+  const retryButton = document.createElement('button');
+  retryButton.type = 'button';
+  retryButton.className = 'action-btn btn-sm';
+  retryButton.style.marginLeft = '8px';
+  retryButton.textContent = `只重试${DOWNSTREAM_SYNC_LABELS[stepName]}`;
+  retryButton.addEventListener('click', () => syncDownstreamFromV1(stepName));
+  status.appendChild(retryButton);
+}
+
+function downstreamSyncSummary(steps) {
+  return ['matrix', 'links', 'scoring']
+    .filter(step => steps?.[step])
+    .map(step => `${DOWNSTREAM_SYNC_LABELS[step]}：${steps[step].success ? '成功' : `失败（${steps[step].message || '原因未返回'}）`}`)
+    .join('\n');
+}
+
+async function syncDownstreamFromV1(retryStep = '') {
+  if (!retryStep && !await showDangerConfirmModal(
     '一键同步下游确认',
     '将顺序执行机型矩阵、多媒体链接与评分表同步；治理月度召回仍需在治理页导入。确认继续？',
     '确认一键同步'
@@ -17604,29 +18226,54 @@ async function syncDownstreamFromV1() {
   const btn = document.getElementById('syncDownstreamBtn');
   const st = document.getElementById('syncDownstreamStatus');
   if (btn) btn.disabled = true;
-  if (st) st.textContent = '同步中（可能较久，请稍候）…';
+  if (!retryStep) downstreamSyncRetryState = null;
+  if (st) st.textContent = retryStep
+    ? `正在单独重试${DOWNSTREAM_SYNC_LABELS[retryStep]}…`
+    : '同步中（可能较久，请稍候）…';
 
   try {
-    const res = await api('/kb/sync_downstream', 'POST');
+    const res = await api('/kb/sync_downstream', 'POST', retryStep ? { retry_step: retryStep } : {});
     if (res.success) {
-      const s = res.steps || {};
+      const s = retryStep
+        ? { ...(downstreamSyncRetryState?.steps || {}), ...(res.steps || {}) }
+        : (res.steps || {});
       const m = s.matrix || {};
       const l = s.links || {};
       const sc = s.scoring || {};
       const gov = (s.governance && s.governance.note) ? `\n\n治理：${s.governance.note}` : '';
-      alert(
-        `一键同步完成。\n\n矩阵：新增 ${m.added ?? 0}，更新 ${m.updated ?? 0}，删除 ${m.deleted ?? 0}\n` +
-        `多媒体：新增 ${l.count ?? 0}，更新 ${l.updated ?? 0}，解除关联 ${l.unlinked ?? 0}，扫描到链接 ${l.total_found ?? 0}\n` +
-        `评分：${sc.message || (JSON.stringify(sc))}` +
-        gov
-      );
+      if (retryStep) {
+        alert(`单独重试已完成。\n\n${downstreamSyncSummary(s)}`);
+      } else {
+        alert(
+          `一键同步完成。\n\n矩阵：新增 ${m.added ?? 0}，更新 ${m.updated ?? 0}，删除 ${m.deleted ?? 0}\n` +
+          `多媒体：新增 ${l.count ?? 0}，更新 ${l.updated ?? 0}，解除关联 ${l.unlinked ?? 0}，扫描到链接 ${l.total_found ?? 0}\n` +
+          `评分：${sc.message || (JSON.stringify(sc))}` +
+          gov
+        );
+      }
+      downstreamSyncRetryState = null;
       if (st) st.textContent = '✅ 已完成';
     } else {
+      const failedStep = res.failed_step || Object.keys(res.steps || {}).find(step => res.steps[step]?.success === false);
+      const previousSteps = downstreamSyncRetryState?.steps || {};
+      const steps = { ...previousSteps, ...(res.steps || {}) };
+      downstreamSyncRetryState = failedStep ? { failedStep, steps } : null;
+      if (st) st.textContent = `❌ ${res.message || '同步失败'}；已停止后续步骤。`;
+      if (failedStep) renderDownstreamSyncRetryButton(failedStep, `❌ ${res.message || '同步失败'}；已停止后续步骤。`);
+      const summary = downstreamSyncSummary(steps);
+      alert(`一键同步在${DOWNSTREAM_SYNC_LABELS[failedStep] || '未知步骤'}失败，后续步骤已停止。\n\n${summary || res.message || '未返回步骤结果'}\n\n${res.message || ''}`);
       throw new Error(res.message || '失败');
     }
   } catch (e) {
-    if (st) st.textContent = '❌ ' + (e.message || e);
-    alert('一键同步失败: ' + (e.message || e));
+    if (retryStep) {
+      downstreamSyncRetryState = downstreamSyncRetryState || { failedStep: retryStep, steps: {} };
+      downstreamSyncRetryState.failedStep = retryStep;
+      const errorText = `❌ ${e.message || e}；可再次重试${DOWNSTREAM_SYNC_LABELS[retryStep]}。`;
+      if (st) st.textContent = errorText;
+      renderDownstreamSyncRetryButton(retryStep, errorText);
+    } else if (!downstreamSyncRetryState && st) {
+      st.textContent = '❌ ' + (e.message || e);
+    }
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -17986,7 +18633,12 @@ async function submitKBBatchEdit() {
         clearKBCache();
         await loadKBTable(kbCurrentPage || 1);
         const skippedCount = Array.isArray(response.skipped_ids) ? response.skipped_ids.length : 0;
-        const skippedText = skippedCount ? `；${skippedCount} 条无需修改` : '';
+        const skippedIds = Array.isArray(response.skipped_ids)
+            ? response.skipped_ids.map(id => String(id || '').trim()).filter(Boolean)
+            : [];
+        const skippedText = skippedCount
+            ? `；${skippedCount} 条无需修改：${skippedIds.join('、')}`
+            : '';
         showToast(`已批量编辑 ${Number(response.count || 0)} 条数据${skippedText}`, response.warning ? 'warning' : 'success');
         if (response.warning) showToast(response.warning, 'warning');
         closeKBBatchEditModal();
@@ -18064,11 +18716,14 @@ function renderActivityArchives() {
     }
     tbody.innerHTML = activityArchiveBatches.map(item => {
         const batchId = _escapeAttr(String(item.id || ''));
-        const canRestore = item.status === 'archived';
+        const canRestore = item.status === 'archived' || item.status === 'restore_failed';
+        const canRetryArchive = item.status === 'archive_failed';
         const errorTitle = item.last_error ? ` title="${_escapeAttr(item.last_error)}"` : '';
         const createdAt = item.created_at ? new Date(item.created_at).toLocaleString() : '-';
-        const action = canRestore
-            ? `<button type="button" class="action-btn btn-sm" data-activity-archive-id="${batchId}" onclick="restoreActivityArchive(this.dataset.activityArchiveId)">恢复编辑</button>`
+        const action = canRetryArchive
+            ? `<button type="button" class="action-btn btn-sm" data-activity-archive-id="${batchId}" onclick="retryActivityArchive(this.dataset.activityArchiveId)">重试暂存</button>`
+            : canRestore
+            ? `<button type="button" class="action-btn btn-sm" data-activity-archive-id="${batchId}" onclick="restoreActivityArchive(this.dataset.activityArchiveId)">${item.status === 'restore_failed' ? '重试恢复' : '恢复编辑'}</button>`
             : '<span class="text-muted">-</span>';
         return `<tr>
             <td>${escapeHtml(item.batch_name || '-')}</td>
@@ -18094,6 +18749,32 @@ async function loadActivityArchives() {
     }
 }
 window.loadActivityArchives = loadActivityArchives;
+
+async function retryActivityArchive(batchId) {
+    const batch = activityArchiveBatches.find(item => String(item?.id || '') === String(batchId || ''));
+    if (!batch) {
+        showToast('未找到活动暂存批次，请刷新后重试。', 'warning');
+        return;
+    }
+    const confirmed = await showDangerConfirmModal(
+        '重试活动暂存确认',
+        `系统会核对“${batch.batch_name}”当前仍在知识库中的内容，只继续处理与已保存快照一致的记录。`,
+        '核对并重试暂存'
+    );
+    if (!confirmed) return;
+    try {
+        const response = await api(`/kb/activity-archives/${encodeURIComponent(batchId)}/retry-archive`, 'POST', {});
+        if (!response || !response.success) throw new Error(response?.message || '暂存重试失败');
+        clearKBCache();
+        await loadKBTable(1);
+        await loadActivityArchives();
+        showToast(`已完成暂存 ${Number(response.record_count || 0)} 条活动内容`, 'success');
+    } catch (error) {
+        await loadActivityArchives();
+        showToast('活动暂存重试失败: ' + (error.message || String(error)), 'error');
+    }
+}
+window.retryActivityArchive = retryActivityArchive;
 
 function updateActivityArchiveSelectionStatus() {
     const status = document.getElementById('activityArchiveSelectionStatus');
@@ -18140,6 +18821,7 @@ async function confirmActivityArchive() {
         const warnings = Array.isArray(response.warnings) && response.warnings.length ? `；${response.warnings.join('；')}` : '';
         showToast(`已暂存 ${Number(response.record_count || ids.length)} 条活动内容${warnings}`, warnings ? 'warning' : 'success');
     } catch (error) {
+        await loadActivityArchives();
         showToast('活动暂存失败: ' + (error.message || String(error)), 'error');
     } finally {
         if (button) button.disabled = false;
@@ -18170,6 +18852,7 @@ async function restoreActivityArchive(batchId) {
         const warnings = Array.isArray(response.warnings) && response.warnings.length ? `；${response.warnings.join('；')}` : '';
         showToast(`已恢复 ${Number(response.record_count || 0)} 条活动内容，可继续编辑${warnings}`, warnings ? 'warning' : 'success');
     } catch (error) {
+        await loadActivityArchives();
         showToast('活动恢复失败: ' + (error.message || String(error)), 'error');
     }
 }
@@ -19246,6 +19929,14 @@ function __kbEditBuildSubmitPayload() {
     __kbEditSyncLinkTypeValue();
     const formData = new FormData(form);
     const data = Object.fromEntries(formData.entries());
+    if (form.duplicateCheckContext?.task_id) data.duplicate_check_task_id = form.duplicateCheckContext.task_id;
+    if (form.duplicateCheckContext) {
+        form.duplicateCheckContext.operation_id ||= window.crypto?.randomUUID ? window.crypto.randomUUID() : 'kb-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+        data.operation_id = form.duplicateCheckContext.operation_id;
+    } else {
+        data.operation_id = window.crypto?.randomUUID ? window.crypto.randomUUID() : 'kb-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+    }
+
     if (!__kbEditIsCreateMode) {
         const baseDigest = __kbEditInitialDigest || {};
         const currentDigest = __kbEditCollectDigest();
@@ -19937,6 +20628,8 @@ async function __kbEditLoadPendingActivity(wikiId) {
 }
 
 async function openKBEditModal(id = null, options = {}) {
+    const duplicateContextForm = document.getElementById('kbEditForm');
+    if (duplicateContextForm) delete duplicateContextForm.duplicateCheckContext;
     const modal = document.getElementById('kbEditModal');
     const form = document.getElementById('kbEditForm');
     if (!modal || !form) return;
@@ -20296,6 +20989,11 @@ function closeKBEditModal(options = {}) {
     if (__kbEditSaving && !force) return;
 
     const finishClose = () => {
+        const editForm = document.getElementById('kbEditForm');
+        if (editForm) delete editForm.duplicateCheckContext;
+        sessionStorage.removeItem('kb_duplicate_pending_save');
+        document.getElementById('kdSupplementPanel')?.remove();
+
         if (__kbEditDraftTimer) {
             clearTimeout(__kbEditDraftTimer);
             __kbEditDraftTimer = null;
@@ -21721,8 +22419,13 @@ function renderKBSimilarQuestionPicker() {
         input.setAttribute('aria-label', `第 ${index + 1} 条相似问`);
         input.addEventListener('input', () => {
             __kbSimilarPickerItems[index] = input.value;
+            resizeInput();
             filterKBSimilarQuestionPicker();
         });
+        const resizeInput = () => {
+            input.style.height = 'auto';
+            input.style.height = `${Math.max(40, input.scrollHeight)}px`;
+        };
         const remove = document.createElement('button');
         remove.type = 'button';
         remove.className = 'action-btn btn-sm kb-similar-picker-remove';
@@ -21735,6 +22438,7 @@ function renderKBSimilarQuestionPicker() {
         });
         row.append(number, input, remove);
         list.appendChild(row);
+        resizeInput();
     });
     const empty = document.createElement('div');
     empty.id = 'kbSimilarPickerEmpty';
@@ -22250,11 +22954,12 @@ async function __kbEditBuildReleaseSubmission(data) {
     }
     const snapshot = { ...data };
     ['base_version', 'base_values', 'changed_fields', 'operation_id', 'source_code',
-        'change_source', 'quality_task_id', 'base_update_time', 'confirmed_references'].forEach(key => delete snapshot[key]);
+        'change_source', 'quality_task_id', 'base_update_time', 'confirmed_references', 'duplicate_check_task_id'].forEach(key => delete snapshot[key]);
     return {
         wikiId,
         effectMode,
         payload: {
+            duplicate_check_task_id: data.duplicate_check_task_id,
             is_create: __kbEditIsCreateMode,
             effect_mode: effectMode,
             model_ids: modelIds,
@@ -22363,6 +23068,12 @@ async function saveKBItem() {
             } catch (e) {
                 showToast('保存标签异常: ' + e.message, 'error');
             }
+        }
+
+        try {
+            await completeDuplicateCheckAfterSave(savedWikiId, res.duplicate_check_save_receipt);
+        } catch (taskError) {
+            showToast(`知识已保存，但查重任务状态未更新：${taskError.message || taskError}`, 'warning');
         }
 
         // 检查是否有警告信息
@@ -22521,13 +23232,13 @@ function confirmExport() {
     }
 
     // 3. Build Query Params
-    const params = new URLSearchParams();
+    const params = {};
 
     // Common Filters (same as loadKBTable)
     const tableInputs = document.querySelectorAll('input[name="kbTable"]');
     let table = 'knowledge_base_v1';
     tableInputs.forEach(input => { if (input.checked) table = input.value; });
-    params.append('table', table);
+    params.table = table;
 
     // Only apply filters if exporting ALL (filtered results)
     // If exporting SELECTED, we just use IDs
@@ -22540,7 +23251,7 @@ function confirmExport() {
         // Use 'in.(id1,id2)' format for PostgREST if supported, or just pass comma separated
         // The backend updated code handles comma separated list in 'ids' param
         const ids = Array.from(selectedKBRows).join(',');
-        params.append('ids', ids);
+        params.ids = ids;
     } else {
         // Export All (Filtered)
         const id = document.getElementById('idSearch').value.trim();
@@ -22551,31 +23262,87 @@ function confirmExport() {
         const answerType = document.getElementById('answerTypeSearch') ? document.getElementById('answerTypeSearch').value.trim() : '';
         const selectedProductValues = getKBSearchSelectedValues('productNameSearch');
         const selectedAnswerTypeValues = getKBSearchSelectedValues('answerTypeSearch');
+        const selectedTagNames = Array.from(kbSelectedTags).map(name => String(name || '').trim()).filter(Boolean);
+        const selectedCategories = Array.from(kbSelectedProductCategories).map(name => String(name || '').trim()).filter(Boolean);
+        const mappingCategory = document.getElementById('kbMappingTagFilter')?.value || '';
+        const tagMode = document.querySelector('input[name="kbTagFilterMode"]')?.value || 'OR';
+        const url = document.getElementById('urlSearch')?.value.trim() || '';
 
         const statusChips = document.querySelectorAll('#reviewStatusChips .tag-chip.active');
         const statuses = Array.from(statusChips).map(chip => chip.dataset.value);
 
-        if (id) params.append('id', id);
+        if (id) params.id = id;
         if (selectedProductValues.length) {
-            params.append('product_values', JSON.stringify(selectedProductValues));
-            params.append('product_match_mode', kbSearchMultiSelectState.productNameSearch.matchMode || 'any');
-        } else if (product) params.append('product', product);
-        if (question) params.append('question', question);
-        if (similarQuestion) params.append('similar_question', similarQuestion);
-        if (answer) params.append('answer', answer);
-        if (selectedAnswerTypeValues.length) params.append('answer_type_values', JSON.stringify(selectedAnswerTypeValues));
-        else if (answerType) params.append('answer_type', answerType);
-        if (statuses.length > 0) params.append('review_status', statuses.join(','));
+            params.product_values = selectedProductValues;
+            params.product_match_mode = kbSearchMultiSelectState.productNameSearch.matchMode || 'any';
+        } else if (product) params.product = product;
+        if (question) params.question = question;
+        if (similarQuestion) params.similar_question = similarQuestion;
+        if (answer) params.answer = answer;
+        if (selectedAnswerTypeValues.length) params.answer_type_values = selectedAnswerTypeValues;
+        else if (answerType) params.answer_type = answerType;
+        if (statuses.length) params.review_status = statuses.join(',');
+        if (url) params.url = url;
+        if (selectedCategories.length) params.product_categories = selectedCategories;
+        if (selectedTagNames.length) {
+            params.tagNames = selectedTagNames;
+            params.tagMode = tagMode;
+        }
+        if (mappingCategory) params.mappingCategory = mappingCategory;
+
+        const draftFilter = document.getElementById('kbDraftStatusFilter')?.value || '';
+        if (draftFilter) {
+            const draftIds = [];
+            const pendingIds = [];
+            for (let index = 0; index < localStorage.length; index += 1) {
+                const key = localStorage.key(index);
+                if (!key || !key.startsWith(KB_EDIT_DRAFT_KEY_PREFIX)) continue;
+                const wikiId = key.slice(KB_EDIT_DRAFT_KEY_PREFIX.length).trim();
+                if (!wikiId || wikiId === '__new__') continue;
+                try {
+                    const draft = JSON.parse(localStorage.getItem(key) || 'null');
+                    if (draft?.status === 'pending_sync') pendingIds.push(wikiId);
+                    else if (draft?.digest && typeof draft.digest === 'object') draftIds.push(wikiId);
+                } catch {
+                    // Invalid local drafts have the same visible status as no draft.
+                }
+            }
+            if (draftFilter === 'has_draft') params.local_draft_ids = [...draftIds, ...pendingIds];
+            else if (draftFilter === 'pending_sync') params.local_draft_ids = pendingIds;
+            else if (draftFilter === 'no_draft') params.exclude_local_draft_ids = [...draftIds, ...pendingIds];
+        }
     }
 
     // Columns
     if (columns !== '*') {
-        params.append('columns', columns);
+        params.columns = columns;
     }
 
-    // Trigger Download
-    const url = `/api/kb/export?${params.toString()}`;
-    window.open(url, '_blank');
+    fetch(`${API_BASE}/kb/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(params),
+    }).then(async response => {
+        if (!response.ok) {
+            const payload = await response.json().catch(() => ({}));
+            throw new Error(payload.message || `导出失败（HTTP ${response.status}）`);
+        }
+        const blob = await response.blob();
+        const disposition = response.headers.get('Content-Disposition') || '';
+        const filenameMatch = disposition.match(/filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i);
+        const filename = decodeURIComponent(filenameMatch?.[1] || filenameMatch?.[2] || 'kb_export.csv');
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    }).catch(error => {
+        showToast(error.message || '导出失败', 'error');
+    });
 
     closeExportModal();
 }
@@ -22792,7 +23559,14 @@ async function submitMatrixChanges() {
             }
         });
 
-        showToast(`提交完成：${changes.length} 格（涉及 ${affectedCount} 条知识条目）`, 'success');
+        const failedItems = (submitRes?.itemResults || []).filter(item => !item.success);
+        showToast(failedItems.length
+            ? `矩阵部分完成：${submitRes.itemResults.length - failedItems.length} 项成功，${failedItems.length} 项失败`
+            : `提交完成：${changes.length} 格（涉及 ${affectedCount} 条知识条目）`, failedItems.length ? 'warning' : 'success');
+        if (failedItems.length) {
+            const details = failedItems.slice(0, 8).map(item => `${item.question_wiki_id}/${item.product_name}（${item.phase}）：${item.message}`).join('\n');
+            alert(`以下矩阵项未成功：\n${details}${failedItems.length > 8 ? `\n另有 ${failedItems.length - 8} 项` : ''}`);
+        }
         if (submitRes && Array.isArray(submitRes.warnings) && submitRes.warnings.length > 0) {
             showToast(`提交完成，但修改记录写入有告警：${submitRes.warnings[0]}`, 'warning');
         }
@@ -22836,7 +23610,14 @@ async function submitMatrixAllChanges() {
             }
         });
 
-        showToast(`全量提交完成：${changes.length} 格（涉及 ${affectedCount} 条知识条目）`, 'success');
+        const failedItems = (submitRes?.itemResults || []).filter(item => !item.success);
+        showToast(failedItems.length
+            ? `全量矩阵提交部分完成：${submitRes.itemResults.length - failedItems.length} 项成功，${failedItems.length} 项失败`
+            : `全量提交完成：${changes.length} 格（涉及 ${affectedCount} 条知识条目）`, failedItems.length ? 'warning' : 'success');
+        if (failedItems.length) {
+            const details = failedItems.slice(0, 8).map(item => `${item.question_wiki_id}/${item.product_name}（${item.phase}）：${item.message}`).join('\n');
+            alert(`以下矩阵项未成功：\n${details}${failedItems.length > 8 ? `\n另有 ${failedItems.length - 8} 项` : ''}`);
+        }
         if (submitRes && Array.isArray(submitRes.warnings) && submitRes.warnings.length > 0) {
             showToast(`全量提交完成，但修改记录写入有告警：${submitRes.warnings[0]}`, 'warning');
         }
@@ -22848,6 +23629,8 @@ async function submitMatrixAllChanges() {
         setMatrixSubmitButtonLoading(false);
     }
 }
+
+const matrixSubmitRetryOperations = new Map();
 
 async function submitMatrixChangesInBatches(changes, opts = {}) {
     const list = Array.isArray(changes) ? changes : [];
@@ -22886,14 +23669,18 @@ async function submitMatrixChangesInBatches(changes, opts = {}) {
     const totalBatches = batches.length;
     const warnings = [];
     const operationIds = [];
+    const itemResults = [];
+    const batchErrors = [];
     for (let i = 0; i < batches.length; i++) {
         const batchIndex = i + 1;
         if (opts && typeof opts.onProgress === 'function') opts.onProgress(batchIndex, totalBatches);
 
         const batch = batches[i];
+        const retryKey = JSON.stringify([opts.sourceCode || 'product_matrix', batch]);
         const operationId = opts.operationId
             ? `${opts.operationId}-${batchIndex}`
-            : matrixRandomId();
+            : (matrixSubmitRetryOperations.get(retryKey) || matrixRandomId());
+        matrixSubmitRetryOperations.set(retryKey, operationId);
         const res = await api('/matrix/submit_changes', 'POST', {
             operation_id: operationId,
             attempt: 1,
@@ -22902,15 +23689,23 @@ async function submitMatrixChangesInBatches(changes, opts = {}) {
         });
 
         if (!res || !res.success) {
-            if (res && Array.isArray(res.errors) && res.errors.length > 0) {
-                throw new Error(res.errors.join('\n'));
-            }
-            throw new Error((res && (res.message || res.error)) || '提交失败');
+            if (res && Array.isArray(res.item_results)) itemResults.push(...res.item_results);
+            else batchErrors.push((res && (res.errors?.join('\n') || res.message || res.error)) || '提交失败');
+            continue;
+        }
+        if (!(res.item_results || []).some(item => !item.success || item.local_projection_error)) {
+            matrixSubmitRetryOperations.delete(retryKey);
         }
         if (res.operation_id) operationIds.push(res.operation_id);
         if (Array.isArray(res.warnings) && res.warnings.length > 0) warnings.push(...res.warnings);
+        if (Array.isArray(res.item_results)) itemResults.push(...res.item_results);
     }
-    return { warnings, operationIds };
+    if (batchErrors.length) {
+        batchErrors.forEach(message => itemResults.push({
+            question_wiki_id: '', product_name: '', phase: 'batch_submit', success: false, message
+        }));
+    }
+    return { warnings, operationIds, itemResults };
 }
 
 async function openMatrixSubmitLogsModal() {
@@ -26912,6 +27707,21 @@ function getScoringFilterValues() {
     };
 }
 
+function getScoringScoreRangeError() {
+    const minRaw = document.getElementById('scoreSearchMinTotal')?.value.trim() || '';
+    const maxRaw = document.getElementById('scoreSearchMaxTotal')?.value.trim() || '';
+    const minValue = minRaw === '' ? null : Number(minRaw);
+    const maxValue = maxRaw === '' ? null : Number(maxRaw);
+    if ((minRaw && (!Number.isFinite(minValue) || minValue < 0 || minValue > 110)) ||
+        (maxRaw && (!Number.isFinite(maxValue) || maxValue < 0 || maxValue > 110))) {
+        return '总分范围只能填写 0–110 之间的数字';
+    }
+    if (minValue !== null && maxValue !== null && minValue > maxValue) {
+        return '总分下限不能高于上限';
+    }
+    return '';
+}
+
 function scoringItemMatchesFilters(item, filters = getScoringFilterValues()) {
     if (filters.idFilter && !String(item.kb_id || item.id).toLowerCase().includes(filters.idFilter)) return false;
     if (filters.productFilter && !String(item.product_name || '').toLowerCase().includes(filters.productFilter)) return false;
@@ -26931,6 +27741,13 @@ function renderScoringTable(filter = false) {
     const tbody = document.getElementById('scoringTableBody');
     if (!tbody) return;
     tbody.innerHTML = '';
+
+    const scoreRangeError = getScoringScoreRangeError();
+    if (scoreRangeError) {
+        tbody.innerHTML = `<tr><td colspan="10" class="error-message">${_escapeHtml(scoreRangeError)}</td></tr>`;
+        updateScoringPagination(0);
+        return;
+    }
 
     let data = currentScoringData;
 
@@ -27879,29 +28696,40 @@ function updateScoringStats() {
 }
 
 
-function sampleScoring(n) {
+async function sampleScoring(n) {
     selectedScoringRows.clear();
     // Reset all checkboxes visually
     document.querySelectorAll('.scoring-row-check').forEach(cb => cb.checked = false);
 
-    // Filter out already scored items first, if none, use all
-    const unscored = currentScoringData.filter(i => i.status !== 'scored');
-    const pool = unscored.length > 0 ? unscored : currentScoringData;
+    const scoreRangeError = getScoringScoreRangeError();
+    if (scoreRangeError) {
+        alert(scoreRangeError);
+        return;
+    }
+    const filters = getScoringFilterValues();
+    const pool = currentScoringData.filter(item =>
+        scoringItemMatchesFilters(item, filters) &&
+        ['unscored', 'outdated', 'scored'].includes(String(item.status || 'unscored').toLowerCase())
+    );
 
     if (pool.length === 0) {
         alert('没有可供抽样的数据');
         return;
     }
 
-    // Random sample
-    const sample = [];
-    const poolCopy = [...pool];
-
-    for (let i = 0; i < n && poolCopy.length > 0; i++) {
-        const idx = Math.floor(Math.random() * poolCopy.length);
-        sample.push(poolCopy[idx]);
-        poolCopy.splice(idx, 1);
+    let sampleIds;
+    try {
+        const result = await api('/scoring/sample', 'POST', {
+            count: n,
+            ids: pool.map(item => item.kb_id || item.id)
+        });
+        if (!result || !Array.isArray(result.ids)) throw new Error(result?.message || '抽样失败');
+        sampleIds = new Set(result.ids.map(String));
+    } catch (error) {
+        alert(`抽样失败：${error.message}`);
+        return;
     }
+    const sample = pool.filter(item => sampleIds.has(String(item.kb_id || item.id)));
 
     // Add to selection
     sample.forEach(item => selectedScoringRows.add(item.kb_id || item.id));
@@ -27930,7 +28758,7 @@ function sampleScoring(n) {
     // Ensure checkboxes are checked for the visible rows
     // (renderScoringTable already checks selectedScoringRows)
 
-    alert(`已随机抽取 ${sample.length} 条记录并展示。\n(如需查看全部数据，请刷新页面或重新同步)`);
+    alert(`已从当前筛选结果中随机抽取 ${sample.length} 条记录。\n(如需查看全部数据，请刷新页面或重新同步)`);
 }
 
 
@@ -28407,6 +29235,7 @@ function summarizeProductCatalogImpact(impact) {
     const orphanText = orphans.length ? orphans.slice(0, 12).join('、') + (orphans.length > 12 ? '...' : '') : '无';
     return [
         `删除型号：${impact.removed_model_count || 0} 个（${removedText}）`,
+        `将更新知识库适用机型：${impact.affected_kb_count || 0} 条`,
         `将删除矩阵列：${impact.matrix_column_count || 0} 个`,
         `将删除矩阵数据行：${impact.matrix_row_count || 0} 条`,
         `孤儿矩阵型号：${impact.orphan_model_count || 0} 个（${orphanText}），对应 ${impact.orphan_row_count || 0} 条数据`,
@@ -28728,6 +29557,13 @@ async function saveProductCatalog() {
         confirm_cleanup: !!impact.requires_confirmation
     });
     if (!res.success) throw new Error(res.message || 'Unknown error');
+    if (res.catalog) productCatalog = res.catalog;
+    if (res.partial_success) {
+        const failures = (res.item_results || []).filter(item => !item.success);
+        alert('已保存成功的知识修改。以下知识清理失败，相关型号继续保留在目录中，请重试。' + '\n' +
+            failures.map(item => item.question_wiki_id + ' ' + item.message).join('\n'));
+    }
+
     productCatalogBaseline = JSON.parse(JSON.stringify(productCatalog));
 
     matrixAllModels = [];
@@ -29141,6 +29977,14 @@ function renderModelMappingAudit() {
     });
 }
 
+function sortMappingCategoriesByName() {
+    const collator = new Intl.Collator('zh-CN', { numeric: true });
+    modelMappingCategoryOrder = orderedMappingCategories(modelMappings, modelMappingCategoryOrder)
+        .sort((left, right) => collator.compare(left, right));
+    renderModelMappingTable();
+    showToast('已按名称排序，请点击“保存配置”保存', 'success');
+}
+
 function moveMappingCategory(category, direction) {
     const order = orderedMappingCategories(modelMappings, modelMappingCategoryOrder);
     const index = order.indexOf(category);
@@ -29306,17 +30150,40 @@ function renderModelMappingTable() {
             tr.dataset.mappingCategory = category;
 
             const tdName = document.createElement('td');
-            const nameInput = document.createElement('input');
-            nameInput.type = 'text';
-            nameInput.className = 'mm-category-input';
-            nameInput.value = category;
-            nameInput.setAttribute('aria-label', '分类名称，可直接编辑重命名');
-            nameInput.onchange = (e) => renameMappingCategory(category, e.target.value);
-            tdName.appendChild(nameInput);
+            // 分类名默认以多行只读文本展示（长名称自动换行，保证完整可见）；双击切换为编辑态
+            const nameDisplay = document.createElement('div');
+            nameDisplay.className = 'mm-category-name';
+            nameDisplay.innerText = category;
+            nameDisplay.title = `${category}\n双击可重命名`;
+            nameDisplay.tabIndex = 0;
+            tdName.appendChild(nameDisplay);
             const cnt = document.createElement('span');
             cnt.className = 'mm-category-count';
             cnt.innerText = String(models.length);
             tdName.appendChild(cnt);
+
+            const enterEdit = () => {
+                if (!tdName.isConnected || tdName.querySelector('textarea')) return;
+                const nameInput = document.createElement('textarea');
+                nameInput.className = 'mm-category-input mm-category-edit';
+                nameInput.value = category;
+                nameInput.rows = 1;
+                nameInput.setAttribute('aria-label', '分类名称编辑框，Enter 保存，Esc 取消');
+                nameInput.onchange = (e) => renameMappingCategory(category, e.target.value);
+                nameInput.onblur = () => renderModelMappingTable();
+                nameInput.onkeydown = (e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); nameInput.blur(); }
+                    else if (e.key === 'Escape') { nameInput.onchange = null; nameInput.blur(); }
+                };
+                tdName.replaceChild(nameInput, nameDisplay);
+                autoGrowMappingCategoryInput(nameInput);
+                nameInput.focus();
+                nameInput.select();
+            };
+            nameDisplay.addEventListener('dblclick', enterEdit);
+            nameDisplay.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); enterEdit(); }
+            });
 
             const tdModels = document.createElement('td');
             const modelsDiv = document.createElement('div');
@@ -29373,6 +30240,16 @@ function renderModelMappingTable() {
     if (renderedCategoryCount === 0 && tbody) {
         tbody.innerHTML = '<tr><td colspan="3" class="mm-audit-empty">未找到符合条件的分类</td></tr>';
     }
+}
+
+// 编辑分类名时让 textarea 随内容自动增高，保证长名称完整可见
+function autoGrowMappingCategoryInput(input) {
+    const resize = () => {
+        input.style.height = 'auto';
+        input.style.height = `${Math.max(input.scrollHeight, 32)}px`;
+    };
+    input.addEventListener('input', resize);
+    resize();
 }
 
 function addMappingCategory() {
@@ -30620,8 +31497,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 
 // Markdown Editor (Answer) - ToastUI Editor + textarea compatibility
 let __kbAnswerTui = null;
-let __kbAnswerTuiSyncTimer = null;
-let __kbAnswerNormalizing = false;
+let __kbAnswerSettingMarkdown = false;
 
 function __kbAnswerGetTextarea() {
     return document.getElementById('answerEditor');
@@ -30674,35 +31550,187 @@ function __kbAnswerEnsureTui() {
         initialValue: initial,
         usageStatistics: false
     });
-    __kbAnswerTui.on('change', () => {
-        if (__kbAnswerTuiSyncTimer) clearTimeout(__kbAnswerTuiSyncTimer);
-        __kbAnswerTuiSyncTimer = setTimeout(() => {
-            __kbAnswerTuiSyncTimer = null;
-            __kbAnswerSyncToTextarea({ emit: true });
-        }, 120);
-    });
+    __kbAnswerInstallOrderedLists(__kbAnswerTui);
+    __kbAnswerTui.on('change', () => __kbAnswerSyncToTextarea({ emit: true }));
     try { __kbAnswerScheduleLayoutRefresh(); } catch {}
     return __kbAnswerTui;
 }
 
+function __kbAnswerMarkdownLines(doc) {
+    const lines = [];
+    doc.forEach((line, offset) => lines.push({ text: line.textContent, from: offset + 1 }));
+    return lines;
+}
+
+function __kbAnswerListMarkers(root, lines) {
+    const lists = [];
+    const walker = root.walker();
+    for (let entry = walker.next(); entry; entry = walker.next()) {
+        const { node, entering } = entry;
+        if (!entering || node.type !== 'list' || node.listData.type !== 'ordered') continue;
+        const items = [];
+        for (let item = node.firstChild; item; item = item.next) {
+            const [line, column] = item.sourcepos[0];
+            const { text, from } = lines[line - 1];
+            const marker = text.slice(column - 1).match(/^([ \t]*)(\d{1,9})(?=[.)])/);
+            if (marker) items.push({ from: from + column - 1 + marker[1].length, digits: marker[2] });
+        }
+        if (items.length) lists.push(items);
+    }
+    return lists;
+}
+
+function __kbAnswerRenumberLists(transaction, toastMark, parseMarkdown) {
+    let lines = __kbAnswerMarkdownLines(transaction.doc);
+    if (!lines.some(line => /\d{1,9}[.)](?=[ \t]|$)/.test(line.text))) return;
+
+    const before = __kbAnswerMarkdownLines(transaction.before);
+    const previousLists = __kbAnswerListMarkers(toastMark.getRootNode(), before);
+    const startingEdits = [];
+    for (const items of previousLists) {
+        const mapped = items.map(item => transaction.mapping.mapResult(item.from, 1));
+        if (!mapped[0].deleted) continue;
+        const nextIndex = mapped.findIndex(item => !item.deleted);
+        if (nextIndex < 0 || mapped[nextIndex].pos !== mapped[0].pos) continue;
+        // Restore the list start before parsing. After an intro, a list starting at 2
+        // can be parsed as part of the intro paragraph until the marker is fixed.
+        const from = mapped[0].pos;
+        const digits = items[nextIndex].digits;
+        if (digits !== items[0].digits && transaction.doc.textBetween(from, from + digits.length) === digits) {
+            startingEdits.push({ from, digits, replacement: items[0].digits });
+        }
+    }
+    __kbAnswerReplaceListMarkers(transaction, startingEdits);
+    if (startingEdits.length) lines = __kbAnswerMarkdownLines(transaction.doc);
+
+    const previousByStart = new Map();
+    for (const items of previousLists) {
+        const mapped = items.map(item => transaction.mapping.mapResult(item.from, 1));
+        if (!mapped[0].deleted) previousByStart.set(mapped[0].pos, { items, mapped });
+    }
+    const edits = [];
+    const lists = __kbAnswerListMarkers(parseMarkdown(lines.map(line => line.text).join('\n')), lines);
+    for (const items of lists) {
+        const previous = previousByStart.get(items[0].from);
+        if (previous && previous.items.length === items.length && items.every((item, index) =>
+            !previous.mapped[index].deleted && previous.mapped[index].pos === item.from &&
+            previous.items[index].digits === item.digits
+        )) continue;
+        items.forEach((item, index) => {
+            const number = Number(items[0].digits) + index;
+            if (number !== Number(item.digits) && number <= 999999999) {
+                const width = item.digits.startsWith('0') ? item.digits.length : 1;
+                edits.push({ ...item, replacement: String(number).padStart(width, '0') });
+            }
+        });
+    }
+    __kbAnswerReplaceListMarkers(transaction, edits);
+}
+
+function __kbAnswerReplaceListMarkers(transaction, edits) {
+    // Keep the fixes in the same transaction so cursor mapping and undo include them.
+    edits.sort((a, b) => b.from - a.from).forEach(({ from, digits, replacement }) => {
+        transaction.replaceWith(from, from + digits.length, transaction.doc.type.schema.text(replacement));
+    });
+}
+
+function __kbAnswerLiteralMarkdownLines(root) {
+    const lines = new Set();
+    const walker = root.walker();
+    for (let entry = walker.next(); entry; entry = walker.next()) {
+        const { node, entering } = entry;
+        if (!entering || (node.type !== 'codeBlock' && node.type !== 'htmlBlock')) continue;
+        for (let line = node.sourcepos[0][0]; line <= node.sourcepos[1][0]; line++) lines.add(line);
+    }
+    return lines;
+}
+
+function __kbAnswerNormalizeNumberedText(lines, root, firstLine, lastLine, parseMarkdown) {
+    const literal = __kbAnswerLiteralMarkdownLines(root);
+    const numbered = new Set();
+    const normalized = lines.map((text, index) => {
+        const line = index + 1;
+        if (line < firstLine || line > lastLine || literal.has(line)) return text;
+        return text.replace(/^([ \t]*(?:>[ \t]*)*)(\d{1,9})([.．、)）])([ \t]*)(?=\S)/, (match, indent, number, delimiter, spacing) => {
+            if (!spacing && (delimiter === '.' || delimiter === '．') && /\d/.test(text[match.length])) return match;
+            numbered.add(line);
+            if (spacing && (delimiter === '.' || delimiter === ')')) return match;
+            return `${indent}${number}${delimiter === ')' ? ')' : '.'} `;
+        });
+    });
+    if (!numbered.size) return null;
+
+    const changed = normalized.some((line, index) => line !== lines[index]);
+    const parsed = changed ? parseMarkdown(normalized.join('\n')) : root;
+    const walker = parsed.walker();
+    for (let entry = walker.next(); entry; entry = walker.next()) {
+        const { node, entering } = entry;
+        if (entering && node.type === 'item' && node.listData.type === 'ordered') numbered.delete(node.sourcepos[0][0]);
+    }
+    // Markdown requires a blank line before a list that starts above 1 in a paragraph.
+    for (const line of numbered) {
+        if (line > 1 && !numbered.has(line - 1) && /^\d{1,9}[.)][ \t]/.test(normalized[line - 1])) {
+            normalized[line - 1] = '\n' + normalized[line - 1];
+        }
+    }
+    return normalized;
+}
+
+function __kbAnswerInstallOrderedLists(editor) {
+    const markdown = editor.getCurrentModeEditor?.();
+    if (!markdown) return;
+    const { view, commands } = markdown;
+    const toastMark = markdown.getToastMark();
+    const parseMarkdown = text => new toastMark.constructor(text, {
+        referenceDefinition: toastMark.referenceDefinition
+    }).getRootNode();
+    const dispatchTransaction = view.props.dispatchTransaction;
+    view.setProps({
+        dispatchTransaction(transaction) {
+            if (transaction.docChanged && !__kbAnswerSettingMarkdown && !view.composing && !transaction.getMeta('history$')) {
+                __kbAnswerRenumberLists(transaction, toastMark, parseMarkdown);
+            }
+            dispatchTransaction.call(view, transaction);
+        }
+    });
+
+    // Toast UI uses a hidden clipboard textarea for keyboard paste in Markdown mode.
+    editor.getEditorElements().mdEditor.addEventListener('paste', event => {
+        const clipboard = event.clipboardData;
+        const text = clipboard?.getData('text/plain');
+        if (!text || clipboard.files.length) return;
+        const [start, end] = editor.getSelection();
+        const [line, column] = start;
+        if (__kbAnswerLiteralMarkdownLines(toastMark.getRootNode()).has(line)) return;
+        const lines = text.split(/\r\n?|\n/);
+        const normalized = __kbAnswerNormalizeNumberedText(lines, parseMarkdown(text), column === 1 ? 1 : 2, lines.length, parseMarkdown);
+        if (!normalized || normalized.every((value, index) => value === lines[index])) return;
+        event.preventDefault();
+        event.stopPropagation();
+        editor.replaceSelection(normalized.join('\n'), start, end);
+    }, true);
+
+    editor.addCommand('markdown', 'orderedList', options => {
+        const [[first], [endLine, endColumn]] = editor.getSelection();
+        const last = endColumn === 1 && endLine > first ? endLine - 1 : endLine;
+        const lines = toastMark.getLineTexts();
+        const normalized = __kbAnswerNormalizeNumberedText(lines, toastMark.getRootNode(), first, last, parseMarkdown);
+        if (!normalized) {
+            commands.orderedList(options);
+        } else if (normalized.some((value, index) => value !== lines[index])) {
+            editor.replaceSelection(normalized.slice(first - 1, last).join('\n'), [first, 1], [last, lines[last - 1].length + 1]);
+        }
+    });
+}
+
 function __kbAnswerNormalizeDuplicateListPrefixes(md) {
-    return String(md ?? '').replace(/^(\s*)(\d+)\.\s+(\d+)\.\s+/gm, '$1$3. ');
+    return String(md ?? '').replace(/^([ \t]*)\d+\.[ \t]+(\d+)\.[ \t]+/gm, '$1$2. ');
 }
 
 function __kbAnswerSyncToTextarea(opts = {}) {
     const ta = __kbAnswerGetTextarea();
     if (!ta || !__kbAnswerTui) return;
-    let md = __kbAnswerTui.getMarkdown();
-    const normalized = __kbAnswerNormalizeDuplicateListPrefixes(md);
-    if (normalized !== md && !__kbAnswerNormalizing) {
-        __kbAnswerNormalizing = true;
-        try {
-            __kbAnswerTui.setMarkdown(normalized);
-            md = normalized;
-        } finally {
-            __kbAnswerNormalizing = false;
-        }
-    }
+    const md = __kbAnswerTui.getMarkdown();
     if (ta.value !== md) ta.value = md;
     if (opts.emit) {
         try { ta.dispatchEvent(new Event('input', { bubbles: true })); } catch {}
@@ -30712,7 +31740,7 @@ function __kbAnswerSyncToTextarea(opts = {}) {
 
 function __kbAnswerSetMarkdown(md, _opts = {}) {
     const ta = __kbAnswerGetTextarea();
-    const text = String(md ?? '');
+    const text = __kbAnswerNormalizeDuplicateListPrefixes(md);
     if (ta) {
         ta.value = text;
         try { ta.dispatchEvent(new Event('input', { bubbles: true })); } catch {}
@@ -30720,7 +31748,8 @@ function __kbAnswerSetMarkdown(md, _opts = {}) {
     }
     const tui = __kbAnswerEnsureTui();
     if (tui) {
-        try { tui.setMarkdown(text); } catch {}
+        __kbAnswerSettingMarkdown = true;
+        try { tui.setMarkdown(text); } catch {} finally { __kbAnswerSettingMarkdown = false; }
     }
     try { __kbAnswerScheduleLayoutRefresh(); } catch {}
 }
