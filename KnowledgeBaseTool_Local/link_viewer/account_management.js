@@ -4,6 +4,70 @@
   var actionNames = { view: '查看', create: '新增', edit: '编辑', delete: '删除', import: '导入', export: '导出', manage: '管理', review: '复核和提交', publish: '正式发布' };
   var overlay;
   var closeManager;
+  var STYLES = [
+    '.am-overlay{position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.55);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:24px;animation:am-fade-in .22s ease}',
+    '@keyframes am-fade-in{from{opacity:0}to{opacity:1}}',
+    '@keyframes am-slide-up{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}',
+    '.am-panel{background:var(--card,#fff);color:var(--foreground,#1f2937);border-radius:var(--radius-2xl,24px);width:min(760px,100%);max-height:88vh;overflow:hidden;display:flex;flex-direction:column;box-shadow:var(--shadow-xl,0 20px 25px rgba(0,0,0,.1));animation:am-slide-up .28s cubic-bezier(.16,1,.3,1)}',
+    '.am-header{display:flex;align-items:center;gap:14px;padding:22px 26px;border-bottom:1px solid var(--border,#e5e7eb);flex-shrink:0;background:linear-gradient(180deg,rgba(0,82,255,.05),transparent)}',
+    '.am-header-icon{width:42px;height:42px;border-radius:14px;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:var(--gradient-primary,linear-gradient(to right,#0052FF,#4D7CFF));color:#fff;box-shadow:var(--shadow-accent,0 4px 14px rgba(0,82,255,.25))}',
+    '.am-header-icon svg{width:22px;height:22px}',
+    '.am-header-text{flex:1;min-width:0}',
+    '.am-title{margin:0;font-size:19px;font-weight:700;letter-spacing:.01em;color:var(--foreground,#0F172A)}',
+    '.am-subtitle{overflow-wrap:anywhere;margin:3px 0 0;font-size:12.5px;color:var(--muted-foreground,#64748B)}',
+    '.am-content{padding:22px 26px;overflow:auto;min-height:0}',
+    '.am-close{width:36px;height:36px;min-height:36px;padding:0;flex-shrink:0;display:flex;align-items:center;justify-content:center;cursor:pointer;border:none;background:transparent;border-radius:var(--radius-full,9999px);color:var(--muted-foreground,#64748B);font-size:22px;line-height:1;transition:all 180ms ease}',
+    '.am-close:hover{background:var(--muted,#F1F5F9);color:var(--foreground,#0F172A)}',
+    '.am-notice{display:flex;gap:10px;align-items:flex-start;padding:12px 16px;margin:0 0 18px;border-radius:var(--radius-md,12px);background:rgba(0,82,255,.06);border:1px solid rgba(0,82,255,.14);color:var(--muted-foreground,#475569);font-size:13px;line-height:1.6}',
+    '.am-notice svg{width:16px;height:16px;flex-shrink:0;margin-top:2px;color:var(--accent,#0052FF)}',
+    '.am-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:14px 16px;margin-bottom:20px;border-radius:var(--radius-lg,16px);background:var(--muted,#F8FAFC);border:1px solid var(--border,#E2E8F0)}',
+    '.am-input{flex:1;min-width:200px;height:40px;padding:0 14px;border:1px solid var(--border,#E2E8F0);border-radius:var(--radius-md,12px);background:var(--card,#fff);color:var(--foreground,#0F172A);font-size:13px;outline:none;transition:border-color 180ms ease,box-shadow 180ms ease}',
+    '.am-input:focus{border-color:var(--accent,#0052FF);box-shadow:0 0 0 3px rgba(0,82,255,.12)}',
+    '.am-input::placeholder{color:var(--muted-foreground,#94A3B8)}',
+    '.am-btn{min-height:40px;padding:9px 16px;border-radius:var(--radius-md,12px);font-size:13px;font-weight:600;border:1px solid transparent;cursor:pointer;transition:all 180ms ease;white-space:nowrap;display:inline-flex;align-items:center;gap:6px}',
+    '.am-btn-primary{background:var(--gradient-primary,linear-gradient(to right,#0052FF,#4D7CFF));color:#fff;box-shadow:var(--shadow-accent,0 4px 14px rgba(0,82,255,.25))}',
+    '.am-btn-primary:hover{box-shadow:var(--shadow-accent-lg,0 8px 24px rgba(0,82,255,.35));transform:translateY(-1px)}',
+    '.am-btn-ghost{background:transparent;color:var(--muted-foreground,#475569);border-color:var(--border,#E2E8F0)}',
+    '.am-btn-ghost:hover{background:var(--card,#fff);color:var(--foreground,#0F172A);border-color:#CBD5E1}',
+    '.am-btn-danger{background:rgba(220,38,38,.06);color:#DC2626;border-color:rgba(220,38,38,.2)}',
+    '.am-btn-danger:hover{background:rgba(220,38,38,.12);border-color:rgba(220,38,38,.35)}',
+    '.am-section-label{display:flex;align-items:center;gap:10px;margin:0 0 12px;font-size:12px;font-weight:700;letter-spacing:.12em;color:var(--muted-foreground,#64748B);text-transform:uppercase}',
+    '.am-section-label::after{content:"";flex:1;height:1px;background:var(--border,#E2E8F0)}',
+    '.am-account{display:flex;align-items:center;gap:14px;padding:14px 18px;margin-bottom:10px;border-radius:var(--radius-lg,16px);border:1px solid var(--border,#E2E8F0);background:var(--card,#fff);flex-wrap:wrap;transition:border-color 180ms ease,box-shadow 180ms ease}',
+    '.am-account:hover{border-color:#CBD5E1;box-shadow:var(--shadow-sm,0 1px 3px rgba(0,0,0,.06))}',
+    '.am-avatar{width:38px;height:38px;flex-shrink:0;border-radius:var(--radius-full,9999px);display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;color:#fff;background:var(--gradient-primary-diagonal,linear-gradient(135deg,#0052FF,#4D7CFF))}',
+    '.am-avatar--owner{background:linear-gradient(135deg,#F59E0B,#F97316)}',
+    '.am-avatar--inactive{background:#CBD5E1;color:#64748B}',
+    '.am-account-info{flex:1;min-width:140px;display:flex;flex-direction:column;gap:2px}',
+    '.am-account-name{font-size:14px;font-weight:600;color:var(--foreground,#0F172A);overflow-wrap:anywhere}',
+    '.am-account-actions{display:flex;gap:8px;flex-wrap:wrap}',
+    '.am-account-actions .am-btn{min-height:32px;padding:6px 12px;font-size:12px}',
+    '.am-badge{display:inline-flex;align-items:center;gap:5px;width:fit-content;padding:2px 9px;border-radius:var(--radius-full,9999px);font-size:11px;font-weight:600;line-height:1.5}',
+    '.am-badge::before{content:"";width:6px;height:6px;border-radius:var(--radius-full,9999px);background:currentColor}',
+    '.am-badge--owner{background:rgba(245,158,11,.12);color:#B45309}',
+    '.am-badge--active{background:rgba(22,163,74,.1);color:#15803D}',
+    '.am-badge--inactive{background:var(--muted,#F1F5F9);color:var(--muted-foreground,#64748B)}',
+    '.am-loading{margin:32px 0;text-align:center;color:var(--muted-foreground,#64748B);font-size:13px}',
+    '.am-empty{margin:32px 0;text-align:center;color:var(--muted-foreground,#94A3B8);font-size:13px}',
+    '.am-fieldset{margin:0 0 14px;padding:14px 16px;border:1px solid var(--border,#E2E8F0);border-radius:var(--radius-lg,16px);background:var(--card,#fff)}',
+    '.am-fieldset legend{padding:0 8px;font-size:13px;font-weight:700;color:var(--foreground,#0F172A)}',
+    '.am-check{display:inline-flex;align-items:center;gap:6px;margin:6px 14px 6px 0;padding:6px 12px;border-radius:var(--radius-md,12px);border:1px solid var(--border,#E2E8F0);cursor:pointer;font-size:12.5px;color:var(--muted-foreground,#475569);transition:all 180ms ease;user-select:none}',
+    '.am-check:hover{border-color:var(--accent,#0052FF);color:var(--accent,#0052FF)}',
+    '.am-check input{accent-color:var(--accent,#0052FF);margin:0;cursor:pointer}',
+    '.am-check:has(input:checked){background:rgba(0,82,255,.07);border-color:rgba(0,82,255,.35);color:var(--accent,#0052FF);font-weight:600}',
+    '.am-form-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px;padding-top:16px;border-top:1px solid var(--border,#E2E8F0)}',
+    '.am-back-btn{margin-right:auto}',
+    '@media (max-width:560px){.am-account-actions{width:100%}.am-toolbar{flex-direction:column;align-items:stretch}.am-input{min-width:0}}'
+  ].join('\n');
+  var ICONS = {
+    users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>'
+  };
+  function injectStyles() {
+    if (document.getElementById('am-styles')) return;
+    var style = element('style'); style.id = 'am-styles'; style.textContent = STYLES;
+    document.head.appendChild(style);
+  }
   async function api(path, options) {
     var response = await fetch(path, Object.assign({ credentials: 'same-origin', headers: { 'Content-Type': 'application/json' } }, options || {}));
     var data = await response.json();
@@ -11,21 +75,37 @@
     return data;
   }
   function element(tag, text) { var node = document.createElement(tag); if (text) node.textContent = text; return node; }
-  function button(text, callback) {
-    var node = element('button', text); node.type = 'button'; node.className = 'action-btn btn-secondary-outline';
+  function button(text, callback, variant) {
+    var node = element('button', text); node.type = 'button'; node.className = 'am-btn ' + (variant || 'am-btn-ghost');
     node.addEventListener('click', async function () { try { await callback(); } catch (error) { alert(error.message || '操作失败'); } });
+    return node;
+  }
+  function badge(account) {
+    var node;
+    if (account.role === 'owner') node = element('span', '主账号'), node.className = 'am-badge am-badge--owner';
+    else if (account.active) node = element('span', '启用'), node.className = 'am-badge am-badge--active';
+    else node = element('span', '停用'), node.className = 'am-badge am-badge--inactive';
+    return node;
+  }
+  function avatar(account) {
+    var node = element('span', (account.username || '?').charAt(0).toUpperCase());
+    node.className = 'am-avatar' + (account.role === 'owner' ? ' am-avatar--owner' : account.active ? '' : ' am-avatar--inactive');
     return node;
   }
   async function openManager() {
     if (closeManager) closeManager();
     var opener = document.activeElement;
-    overlay = element('div'); overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:20px';
+    overlay = element('div'); overlay.className = 'am-overlay';
     var currentOverlay = overlay;
-    var panel = element('section'); panel.style.cssText = 'background:white;color:#1f2937;border-radius:12px;width:min(900px,100%);max-height:90vh;overflow:hidden;display:flex;flex-direction:column;box-sizing:border-box';
+    var panel = element('section'); panel.className = 'am-panel';
     panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', '账号管理'); panel.setAttribute('aria-modal', 'true');
-    var header = element('div'); header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 24px;border-bottom:1px solid #e5e7eb;flex-shrink:0';
-    var title = element('h2', '账号管理'); title.style.cssText = 'margin:0;font-size:22px';
-    var content = element('div'); content.style.cssText = 'padding:20px 24px;overflow:auto;min-height:0';
+    var header = element('div'); header.className = 'am-header';
+    var headerIcon = element('div'); headerIcon.className = 'am-header-icon'; headerIcon.innerHTML = ICONS.users;
+    var headerText = element('div'); headerText.className = 'am-header-text';
+    var title = element('h2', '账号管理'); title.className = 'am-title';
+    var subtitle = element('p', '管理子账号、权限与登录状态'); subtitle.className = 'am-subtitle';
+    headerText.appendChild(title); headerText.appendChild(subtitle);
+    var content = element('div'); content.className = 'am-content';
     var previousOverflow = document.body.style.overflow;
     function close() {
       currentOverlay.remove();
@@ -43,80 +123,110 @@
         else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
       }
     }
-    var closeButton = button('×', close);
+    var closeButton = element('button', '×'); closeButton.type = 'button'; closeButton.className = 'am-close';
+    closeButton.addEventListener('click', close);
     closeButton.setAttribute('aria-label', '关闭账号管理'); closeButton.title = '关闭（Esc）';
-    closeButton.style.cssText = 'font-size:26px;line-height:1;width:40px;height:40px;padding:0;flex-shrink:0;display:flex;align-items:center;justify-content:center;cursor:pointer';
-    header.appendChild(title); header.appendChild(closeButton);
+    header.appendChild(headerIcon); header.appendChild(headerText); header.appendChild(closeButton);
     panel.appendChild(header); panel.appendChild(content);
     overlay.appendChild(panel); document.body.appendChild(overlay);
     overlay.addEventListener('click', function (event) { if (event.target === currentOverlay) close(); });
     closeManager = close; document.addEventListener('keydown', handleKey);
     document.body.style.overflow = 'hidden'; closeButton.focus();
-    content.appendChild(element('p', '正在加载账号…'));
+    var loading = element('p', '正在加载账号…'); loading.className = 'am-loading';
+    content.appendChild(loading);
+    function notice(text) {
+      var node = element('div'); node.className = 'am-notice';
+      node.innerHTML = ICONS.info;
+      node.appendChild(element('span', text));
+      return node;
+    }
     async function render() {
       var data = await api('/api/accounts'); content.replaceChildren();
       title.textContent = '账号管理';
-      content.appendChild(element('p', '新账号默认无业务权限。临时密码只显示一次，请妥善交付。'));
-      var username = element('input'); username.placeholder = '子账号用户名'; username.maxLength = 80; content.appendChild(username);
-      content.appendChild(button('创建子账号', async function () {
+      subtitle.textContent = '管理子账号、权限与登录状态';
+      content.appendChild(notice('新账号默认无业务权限。临时密码只显示一次，请妥善交付。'));
+      var toolbar = element('div'); toolbar.className = 'am-toolbar';
+      var username = element('input'); username.className = 'am-input'; username.placeholder = '子账号用户名'; username.maxLength = 80;
+      toolbar.appendChild(username);
+      toolbar.appendChild(button('创建子账号', async function () {
         var result = await api('/api/accounts', { method: 'POST', body: JSON.stringify({ username: username.value }) });
         alert('临时密码，请立即保存并安全交付：' + result.temporary_password); await render();
-      }));
-      content.appendChild(button('查看账号操作记录', async function () {
+      }, 'am-btn-primary'));
+      toolbar.appendChild(button('查看账号操作记录', async function () {
         var audit = await api('/api/account-audit');
         alert(audit.entries.map(function (entry) { return entry.created_at + ' ' + entry.actor + ' → ' + entry.target + ' ' + entry.action; }).join('\n') || '暂无记录');
       }));
+      content.appendChild(toolbar);
+      content.appendChild((function () { var label = element('div', '账号列表'); label.className = 'am-section-label'; return label; }()));
+      if (!data.accounts.length) {
+        var empty = element('p', '暂无账号'); empty.className = 'am-empty';
+        content.appendChild(empty);
+      }
       for (var account of data.accounts) {
-        var row = element('div'); row.style.cssText = 'border-top:1px solid #ddd;padding:16px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap';
-        row.appendChild(element('strong', account.username + (account.role === 'owner' ? '（主账号）' : account.active ? '（启用）' : '（停用）')));
+        var row = element('div'); row.className = 'am-account';
+        row.appendChild(avatar(account));
+        var info = element('div'); info.className = 'am-account-info';
+        info.appendChild(element('span', account.username)).className = 'am-account-name';
+        info.appendChild(badge(account));
+        row.appendChild(info);
+        var actionsWrap = element('div'); actionsWrap.className = 'am-account-actions';
         if (account.role === 'member') {
           (function (selected) {
-            row.appendChild(button('配置权限', async function () { await editPermissions(selected, data.available_permissions); }));
-            row.appendChild(button(selected.active ? '停用' : '启用', async function () {
+            actionsWrap.appendChild(button('配置权限', async function () { await editPermissions(selected, data.available_permissions); }));
+            actionsWrap.appendChild(button(selected.active ? '停用' : '启用', async function () {
               if (!confirm('确认' + (selected.active ? '停用' : '启用') + '账号 ' + selected.username + '？')) return;
               await api('/api/accounts/' + selected.id, { method: 'PATCH', body: JSON.stringify({ active: !selected.active }) }); await render();
             }));
-            row.appendChild(button('重置密码', async function () {
+            actionsWrap.appendChild(button('重置密码', async function () {
               if (!confirm('确认重置密码并使旧会话失效？')) return;
               var result = await api('/api/accounts/' + selected.id + '/reset-password', { method: 'POST' });
               alert('新临时密码，请立即保存并安全交付：' + result.temporary_password);
             }));
-            var deleteButton = button('删除子账号', async function () {
+            actionsWrap.appendChild(button('删除子账号', async function () {
               if (!confirm('确认删除子账号“' + selected.username + '”？删除后将立即退出登录，无法重新启用。历史操作记录和用户名保留。')) return;
               await api('/api/accounts/' + selected.id, { method: 'DELETE' }); await render();
-            });
-            deleteButton.style.color = '#b91c1c';
-            row.appendChild(deleteButton);
+            }, 'am-btn-danger'));
           }(account));
         }
+        row.appendChild(actionsWrap);
         content.appendChild(row);
       }
     }
     async function editPermissions(selected, available) {
-      var detail = await api('/api/accounts/' + selected.id); content.replaceChildren(); title.textContent = '配置权限 · ' + selected.username;
-      content.appendChild(element('p', '操作权限需同时勾选本模块的查看权限。新品提交还需机型矩阵的查看和复核权限。授权后请刷新页面。'));
+      var detail = await api('/api/accounts/' + selected.id); content.replaceChildren();
+      title.textContent = '配置权限';
+      subtitle.textContent = '子账号 · ' + selected.username;
+      content.appendChild(notice('操作权限需同时勾选本模块的查看权限。新品提交还需机型矩阵的查看和复核权限。授权后请刷新页面。'));
       var current = new Set(detail.account.permissions.map(function (p) { return p.module + '.' + p.action; })); var checks = [];
       Object.entries(available).forEach(function (entry) {
-        var section = element('fieldset'); section.style.cssText = 'margin:12px 0;padding:12px;border:1px solid #ddd';
-        section.appendChild(element('legend', moduleNames[entry[0]] || entry[0]));
+        var section = element('fieldset'); section.className = 'am-fieldset';
+        var legend = element('legend', moduleNames[entry[0]] || entry[0]);
+        section.appendChild(legend);
         entry[1].forEach(function (action) {
-          var label = element('label'); label.style.cssText = 'display:inline-flex;gap:5px;margin:6px 14px 6px 0';
+          var label = element('label'); label.className = 'am-check';
           var checkbox = element('input'); checkbox.type = 'checkbox'; checkbox.checked = current.has(entry[0] + '.' + action);
           checks.push({ node: checkbox, module: entry[0], action: action });
           label.appendChild(checkbox); label.appendChild(document.createTextNode(actionNames[action] || action)); section.appendChild(label);
         }); content.appendChild(section);
       });
-      content.appendChild(button('保存权限', async function () {
+      var formActions = element('div'); formActions.className = 'am-form-actions';
+      var backButton = button('返回', render); backButton.classList.add('am-back-btn');
+      formActions.appendChild(backButton);
+      formActions.appendChild(button('保存权限', async function () {
         var permissions = checks.filter(function (item) { return item.node.checked; }).map(function (item) { return { module: item.module, action: item.action }; });
         await api('/api/accounts/' + selected.id, { method: 'PATCH', body: JSON.stringify({ permissions: permissions }) }); await render();
-      }));
-      content.appendChild(button('返回', render));
+      }, 'am-btn-primary'));
+      content.appendChild(formActions);
     }
     await render();
   }
   window.addEventListener('DOMContentLoaded', async function () {
     try { var status = await api('/api/status'); if (!status.logged_in || status.role !== 'owner') return;
-      var actions = document.querySelector('.workbench-header-actions'); if (actions) actions.prepend(button('账号管理', openManager));
+      var actions = document.querySelector('.workbench-header-actions');
+      if (actions) {
+        injectStyles();
+        actions.prepend(button('账号管理', openManager, 'am-btn-ghost'));
+      }
     } catch (_) { /* Multi-account mode may be disabled. */ }
   });
 }());

@@ -42,6 +42,28 @@ async function setup() {
     return { browser, page };
 }
 
+function accountCard(page, username) {
+    return page.locator('.am-account').filter({ has: page.getByText(username, { exact: true }) });
+}
+
+test('account styling is ready before opening and permissions retain the selected member', async () => {
+    const { browser, page } = await setup();
+    try {
+        const opener = page.getByRole('button', { name: '账号管理', exact: true });
+        assert.equal(await opener.evaluate(node => getComputedStyle(node).display), 'inline-flex');
+        await opener.click();
+        await accountCard(page, 'synthetic-member').getByRole('button', { name: '配置权限' }).click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByText('子账号 · synthetic-member', { exact: true }).waitFor();
+        const view = dialog.getByRole('checkbox', { name: '查看' });
+        await view.check();
+        assert.equal(await view.isChecked(), true);
+        await dialog.getByRole('button', { name: '返回' }).click();
+        await accountCard(page, 'synthetic-member').waitFor();
+        assert.equal(await page.locator('#am-styles').count(), 1);
+    } finally { await browser.close(); }
+});
+
 for (const action of ['header', 'escape', 'backdrop']) {
     test('account manager closes via ' + action + ' and restores focus', async () => {
         const { browser, page } = await setup();
@@ -81,21 +103,24 @@ test('deleting a member requires confirmation and never offers owner deletion', 
         const remove = page.getByRole('button', { name: '删除子账号', exact: true });
         await remove.waitFor();
         assert.equal(await remove.count(), 1);
-        assert.equal(await page.getByText('admin（主账号）', { exact: true }).locator('..').getByRole('button').count(), 0);
+        const owner = accountCard(page, 'admin');
+        const member = accountCard(page, 'synthetic-member');
+        assert.equal(await owner.getByText('主账号', { exact: true }).count(), 1);
+        assert.equal(await owner.getByRole('button').count(), 0);
         page.once('dialog', dialog => dialog.dismiss());
         await remove.click();
         assert.deepEqual(await page.evaluate(() => window.deletedAccounts), []);
-        assert.equal(await page.getByText('synthetic-member（启用）', { exact: true }).count(), 1);
+        assert.equal(await member.getByText('启用', { exact: true }).count(), 1);
         let confirmation = '';
         page.once('dialog', async dialog => { confirmation = dialog.message(); await dialog.accept(); });
         await remove.click();
         await page.waitForFunction(() => window.deletedAccounts.length === 1);
-        await page.getByText('synthetic-member（启用）', { exact: true }).waitFor({ state: 'detached' });
+        await member.waitFor({ state: 'detached' });
         assert.match(confirmation, /synthetic-member/);
         assert.match(confirmation, /无法重新启用/);
         assert.deepEqual(await page.evaluate(() => window.deletedAccounts), ['/api/accounts/1']);
         assert.equal(await remove.count(), 0);
-        assert.equal(await page.getByText('admin（主账号）', { exact: true }).count(), 1);
+        assert.equal(await owner.getByText('主账号', { exact: true }).count(), 1);
     } finally { await browser.close(); }
 });
 
@@ -110,7 +135,7 @@ test('failed member deletion shows an error and preserves the row', async () => 
         }));
         await page.getByRole('button', { name: '删除子账号', exact: true }).click();
         assert.equal(await alert, '删除失败，请重试');
-        assert.equal(await page.getByText('synthetic-member（启用）', { exact: true }).count(), 1);
+        assert.equal(await accountCard(page, 'synthetic-member').getByText('启用', { exact: true }).count(), 1);
     } finally { await browser.close(); }
 });
 
