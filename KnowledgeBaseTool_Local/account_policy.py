@@ -227,6 +227,7 @@ _allow('owner', 'GET', '''
     /api/smart_mapping/template
     /api/tags
 ''')
+_allow('owner', 'DELETE', '/api/accounts/<int:user_id>')
 _allow('owner', 'PATCH', '''
     /api/accounts/<int:user_id>
     /api/quality/pools/<int:pool_id>

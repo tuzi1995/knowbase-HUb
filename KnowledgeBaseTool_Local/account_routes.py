@@ -116,13 +116,16 @@ def install(app, db_path):
             app.logger.exception('account audit unavailable')
             return jsonify(success=False, message='账号服务不可用'), 503
 
-    @app.route('/api/accounts/<int:user_id>', methods=['GET', 'PATCH'])
+    @app.route('/api/accounts/<int:user_id>', methods=['GET', 'PATCH', 'DELETE'])
     def account(user_id):
         if not enabled() or not current_user.is_authenticated:
             return jsonify(success=False, message='需要登录'), 401
         try:
             actor = int(current_user.id)
             account_store.list_accounts(db_path, actor)
+            if request.method == 'DELETE':
+                account_store.delete_member(db_path, actor, user_id)
+                return jsonify(success=True)
             if request.method == 'GET':
                 result = account_store.profile(db_path, user_id)
                 return (jsonify(success=True, account=result), 200) if result else (jsonify(success=False, message='账号不存在'), 404)

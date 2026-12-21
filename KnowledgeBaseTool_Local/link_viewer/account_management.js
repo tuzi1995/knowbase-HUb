@@ -81,6 +81,12 @@
               var result = await api('/api/accounts/' + selected.id + '/reset-password', { method: 'POST' });
               alert('新临时密码，请立即保存并安全交付：' + result.temporary_password);
             }));
+            var deleteButton = button('删除子账号', async function () {
+              if (!confirm('确认删除子账号“' + selected.username + '”？删除后将立即退出登录，无法重新启用。历史操作记录和用户名保留。')) return;
+              await api('/api/accounts/' + selected.id, { method: 'DELETE' }); await render();
+            });
+            deleteButton.style.color = '#b91c1c';
+            row.appendChild(deleteButton);
           }(account));
         }
         content.appendChild(row);

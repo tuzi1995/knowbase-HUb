@@ -1,6 +1,7 @@
 """End-to-end acceptance against a fresh loopback cluster with synthetic data."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import json
 import shutil
 import socket
 import subprocess
@@ -267,13 +268,14 @@ def test_two_browser_sessions_conflict_and_revocation(pg):
             admin.get_by_role('button', name='配置权限').first.click()
             kb.get_by_text('编辑', exact=True).click()
             admin.get_by_role('button', name='保存权限').click()
-            admin.get_by_role('button', name='关闭', exact=True).last.click()
+            admin.get_by_role('button', name='关闭账号管理', exact=True).click()
             member.reload()
             for page, value in [(admin,'甲保存'),(member,'乙草稿')]:
                 page.locator('[data-kb-action="edit-id"][data-kb-value="K1"]').first.click()
                 page.locator('#kbEditForm:not([inert]) #questionEditor').fill(value)
+            dismiss_dialog = lambda dialog: dialog.dismiss()
             for page, status in [(admin,200),(member,409)]:
-                page.on('dialog',lambda dialog: dialog.dismiss())
+                page.on('dialog', dismiss_dialog)
                 with page.expect_response('**/api/kb/update') as saved:
                     page.locator('#saveKBItemBtn').click()
                 assert saved.value.status == status, saved.value.text()
@@ -285,6 +287,16 @@ def test_two_browser_sessions_conflict_and_revocation(pg):
             assert cur.fetchone() == ('甲保存',)
             assert owner.patch('/api/accounts/'+str(created['user_id']),json={'active':False},headers=ORIGIN).status_code == 200
             assert member.request.get(origin+'/api/status').status == 401
+            admin.remove_listener('dialog', dismiss_dialog)
+            admin.on('dialog', lambda dialog: dialog.accept())
+            admin.reload()
+            admin.get_by_role('button', name='账号管理', exact=True).click()
+            with admin.expect_response(lambda response: response.request.method == 'DELETE' and '/api/accounts/' in response.url) as removed:
+                admin.get_by_role('button', name='删除子账号', exact=True).click()
+            assert removed.value.status == 200
+            admin.get_by_role('button', name='删除子账号', exact=True).wait_for(state='detached')
+            assert member.request.post(origin+'/login', data=json.dumps({'username': 'browser', 'password': created['temporary_password']}), headers={'Origin': origin, 'Content-Type': 'application/json'}).status == 401
+            assert any(entry['action'] == 'delete' and entry['target'] == 'browser' for entry in owner.get('/api/account-audit').json['entries'])
             browser.close()
     finally:
         http.shutdown()

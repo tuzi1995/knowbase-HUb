@@ -81,7 +81,8 @@ def migrate(path):
 def profile(path, user_id):
     with _connect(path) as connection:
         row = connection.execute('''SELECT u.id, u.username, p.role, p.active, p.session_version
-            FROM user u JOIN account_profile p ON p.user_id=u.id WHERE u.id=?''',
+            FROM user u JOIN account_profile p ON p.user_id=u.id WHERE u.id=?
+            AND NOT EXISTS (SELECT 1 FROM account_audit a WHERE a.target_id=u.id AND a.action='delete')''',
             (user_id,)).fetchone()
         if row is None:
             return None
@@ -119,7 +120,8 @@ def _owner(connection, actor_id):
 
 def _member(connection, target_id):
     target = connection.execute(
-        "SELECT user_id FROM account_profile WHERE user_id=? AND role='member'", (target_id,)
+        """SELECT user_id FROM account_profile WHERE user_id=? AND role='member'
+        AND NOT EXISTS (SELECT 1 FROM account_audit a WHERE a.target_id=account_profile.user_id AND a.action='delete')""", (target_id,)
     ).fetchone()
     if not target:
         raise ValueError('子账号不存在')
@@ -198,8 +200,22 @@ def list_accounts(path, actor_id):
     with _connect(path) as connection:
         _owner(connection, actor_id)
         rows = connection.execute('''SELECT u.id, u.username, p.role, p.active
-            FROM user u JOIN account_profile p ON p.user_id=u.id ORDER BY u.id''').fetchall()
+            FROM user u JOIN account_profile p ON p.user_id=u.id
+            WHERE NOT EXISTS (SELECT 1 FROM account_audit a WHERE a.target_id=u.id AND a.action='delete')
+            ORDER BY u.id''').fetchall()
         return [dict(row) for row in rows]
+
+
+def delete_member(path, actor_id, target_id):
+    """Remove access and listing while retaining identity for historical audits."""
+    with _connect(path) as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        _owner(connection, actor_id)
+        _member(connection, target_id)
+        connection.execute('DELETE FROM account_permission WHERE user_id=?', (target_id,))
+        connection.execute('UPDATE account_profile SET active=0, session_version=session_version+1, updated_at=? WHERE user_id=?',
+                           (_now(), target_id))
+        _audit(connection, actor_id, target_id, 'delete', {})
 
 
 def list_audit(path, actor_id):

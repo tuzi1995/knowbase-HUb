@@ -265,3 +265,22 @@ def test_wsgi_multi_account_import_rejects_unmigrated_database(tmp_path):
     assert result.returncode != 0
     assert '账号数据库尚未完成迁移' in result.stderr
     assert database.read_bytes() == before
+
+
+def test_delete_member_invalidates_session_and_cannot_delete_owner(accounts):
+    created = accounts.post('/api/accounts', json={'username': 'deleted-user'}, headers=ORIGIN).json
+    target = created['user_id']
+    member = server.app.test_client()
+    password = created['temporary_password']
+    assert member.post('/login', json={'username': 'deleted-user', 'password': password}, headers=ORIGIN).status_code == 200
+    assert member.delete(f'/api/accounts/{target}', headers=ORIGIN).status_code == 403
+    assert accounts.delete(f'/api/accounts/{target}').status_code == 403
+    owner_id = next(row['id'] for row in accounts.get('/api/accounts').json['accounts'] if row['role'] == 'owner')
+    assert accounts.delete(f'/api/accounts/{owner_id}', headers=ORIGIN).status_code == 400
+    assert accounts.delete(f'/api/accounts/{target}', headers=ORIGIN).status_code == 200
+    assert member.get('/api/status').status_code == 401
+    assert member.post('/login', json={'username': 'deleted-user', 'password': password}, headers=ORIGIN).status_code == 401
+    assert accounts.get(f'/api/accounts/{target}').status_code == 404
+    assert accounts.patch(f'/api/accounts/{target}', json={'active': True}, headers=ORIGIN).status_code == 400
+    assert target not in [row['id'] for row in accounts.get('/api/accounts').json['accounts']]
+    assert any(row['action'] == 'delete' and row['target'] == 'deleted-user' for row in accounts.get('/api/account-audit').json['entries'])

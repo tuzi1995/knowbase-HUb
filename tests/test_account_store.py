@@ -74,3 +74,46 @@ def test_cannot_disable_owner_or_grant_unknown_permissions(database):
 def test_schema_validation_rejects_unmigrated_database(database):
     with pytest.raises(RuntimeError, match='迁移'):
         account_store.validate_schema(database)
+
+
+def test_delete_member_hides_account_preserves_history_and_blocks_reactivation(database):
+    account_store.migrate(database)
+    member = account_store.create_member(database, 1, 'removed', 'strong-password')
+    account_store.set_permissions(database, 1, member, [{'module': 'knowledge_base', 'action': 'view'}])
+    account_store.delete_member(database, 1, member)
+    assert account_store.profile(database, member) is None
+    assert member not in [row['id'] for row in account_store.list_accounts(database, 1)]
+    account_store.migrate(database)
+    assert account_store.profile(database, member) is None
+    assert any(row['action'] == 'delete' and row['target'] == 'removed' for row in account_store.list_audit(database, 1))
+    with sqlite3.connect(database) as connection:
+        assert connection.execute('SELECT count(*) FROM account_permission WHERE user_id=?', (member,)).fetchone()[0] == 0
+        assert connection.execute('SELECT username FROM user WHERE id=?', (member,)).fetchone()[0] == 'removed'
+    for operation in [lambda: account_store.set_active(database, 1, member, True),
+                      lambda: account_store.reset_password(database, 1, member, 'new-password'),
+                      lambda: account_store.set_permissions(database, 1, member, []),
+                      lambda: account_store.delete_member(database, 1, member)]:
+        with pytest.raises(ValueError): operation()
+    with pytest.raises(sqlite3.IntegrityError):
+        account_store.create_member(database, 1, 'removed', 'strong-password')
+
+
+def test_deletion_protects_owner_and_rolls_back_when_audit_fails(database):
+    account_store.migrate(database)
+    member = account_store.create_member(database, 1, 'removed', 'strong-password')
+    with pytest.raises(ValueError): account_store.delete_member(database, 1, 1)
+    with pytest.raises(PermissionError): account_store.delete_member(database, member, member)
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TRIGGER reject_delete_audit BEFORE INSERT ON account_audit WHEN NEW.action='delete' BEGIN SELECT RAISE(ABORT,'failed'); END")
+    with pytest.raises(sqlite3.IntegrityError): account_store.delete_member(database, 1, member)
+    assert account_store.profile(database, member)['active'] == 1
+    assert account_store.profile(database, member)['session_version'] == 1
+
+
+def test_disabled_member_can_be_deleted(database):
+    account_store.migrate(database)
+    member = account_store.create_member(database, 1, 'disabled', 'strong-password')
+    account_store.set_active(database, 1, member, False)
+    account_store.delete_member(database, 1, member)
+    assert account_store.profile(database, member) is None
+    assert member not in [row['id'] for row in account_store.list_accounts(database, 1)]
