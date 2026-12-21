@@ -1,0 +1,81 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
+const script = fileURLToPath(new URL('./account_management.js', import.meta.url));
+
+async function setup() {
+    const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH });
+    const page = await browser.newPage({ viewport: { width: 700, height: 500 } });
+    await page.setContent('<div class="workbench-header-actions"></div>');
+    await page.evaluate(() => {
+        window.accountsPending = false;
+        window.fetch = async (url) => {
+            if (url === '/api/accounts' && window.accountsPending) {
+                await new Promise(resolve => { window.finishAccounts = resolve; });
+            }
+            const data = url === '/api/status' ? { logged_in: true, role: 'owner' }
+                : url === '/api/accounts' ? {
+                    accounts: [{ id: 1, username: 'synthetic-member', role: 'member', active: true }],
+                    available_permissions: { knowledge_base: ['view', 'edit'] },
+                } : { account: { permissions: [] } };
+            return { ok: true, json: async () => data };
+        };
+    });
+    await page.addScriptTag({ path: script });
+    await page.evaluate(() => window.dispatchEvent(new Event('DOMContentLoaded')));
+    await page.getByRole('button', { name: '账号管理', exact: true }).waitFor();
+    return { browser, page };
+}
+
+for (const action of ['header', 'escape', 'backdrop']) {
+    test('account manager closes via ' + action + ' and restores focus', async () => {
+        const { browser, page } = await setup();
+        try {
+            await page.getByRole('button', { name: '账号管理', exact: true }).click();
+            const dialog = page.getByRole('dialog');
+            await dialog.getByRole('button', { name: '配置权限' }).waitFor();
+            const close = dialog.getByRole('button', { name: '关闭账号管理', exact: true });
+            await close.waitFor({ timeout: 1500 });
+            const box = await close.boundingBox();
+            const panel = await dialog.boundingBox();
+            assert.ok(box.x > panel.x + panel.width / 2 && box.y < panel.y + 80);
+            if (action === 'header') await close.click();
+            if (action === 'escape') await page.keyboard.press('Escape');
+            if (action === 'backdrop') await page.mouse.click(2, 2);
+            assert.equal(await dialog.count(), 0);
+            assert.equal(await page.getByRole('button', { name: '账号管理', exact: true }).evaluate(node => node === document.activeElement), true);
+        } finally { await browser.close(); }
+    });
+}
+
+test('permission editor retains close control', async () => {
+    const { browser, page } = await setup();
+    try {
+        await page.getByRole('button', { name: '账号管理', exact: true }).click();
+        await page.getByRole('button', { name: '配置权限' }).click();
+        await page.getByRole('button', { name: '保存权限' }).waitFor();
+        await page.getByRole('button', { name: '关闭账号管理', exact: true }).click({ timeout: 1500 });
+        assert.equal(await page.getByRole('dialog').count(), 0);
+    } finally { await browser.close(); }
+});
+
+test('close is available during loading and completion does not reopen modal', async () => {
+    const { browser, page } = await setup();
+    try {
+        await page.evaluate(() => { window.accountsPending = true; });
+        await page.getByRole('button', { name: '账号管理', exact: true }).click();
+        await page.getByRole('button', { name: '关闭账号管理', exact: true }).click({ timeout: 1500 });
+        await page.evaluate(() => window.finishAccounts());
+        assert.equal(await page.getByRole('dialog').count(), 0);
+        await page.evaluate(() => { window.accountsPending = false; });
+        await page.getByRole('button', { name: '账号管理', exact: true }).click();
+        await page.getByRole('button', { name: '配置权限' }).waitFor();
+        assert.equal(await page.getByRole('dialog').count(), 1);
+        await page.keyboard.press('Escape');
+        assert.equal(await page.getByRole('dialog').count(), 0);
+    } finally { await browser.close(); }
+});
