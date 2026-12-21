@@ -28,7 +28,7 @@ function setup({ reachable = true, status = 200, online = false } = {}) {
                 ? { success: true, question_wiki_id: 'diagnostic-only', candidates: [] }
                 : { success: false, message: 'Server error' }) };
         },
-        API_BASE: '/api',
+        API_BASE: '/api', multiAccountEnabled: false,
         localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
         KB_EDIT_PENDING_SYNC_KEY: 'pending-test',
         document: { getElementById: () => button },

@@ -64,13 +64,24 @@ BEGIN
       FROM public.matrix_submit_operation
      WHERE operation_id = p_operation_id
      FOR UPDATE;
-    IF FOUND AND op_row.status = 'success' THEN
-        RETURN jsonb_build_object('success', true, 'idempotent', true,
-                                  'operation_id', p_operation_id,
-                                  'written', (SELECT count(*) FROM public.button WHERE operation_id = p_operation_id));
-    END IF;
-    IF FOUND AND op_row.created_by IS NOT NULL AND op_row.created_by <> p_actor THEN
+    IF FOUND AND op_row.created_by IS DISTINCT FROM p_actor THEN
         RAISE EXCEPTION 'operation_id belongs to another actor';
+    END IF;
+    IF FOUND AND op_row.status = 'success' THEN
+        IF NOT EXISTS (SELECT 1 FROM public.knowledge_base_modifications m
+                        WHERE m.operation_id = p_operation_id AND m.modifier = p_actor
+                          AND m.source_code = p_source_code)
+           OR jsonb_array_length(p_changes) <> (SELECT count(*) FROM public.button WHERE operation_id = p_operation_id)
+           OR EXISTS (SELECT 1 FROM jsonb_array_elements(p_changes) c WHERE NOT EXISTS (
+              SELECT 1 FROM public.button b WHERE b.operation_id = p_operation_id
+                 AND b.question_wiki_id = c->>'question_wiki_id' AND b.product_name = c->>'product_name'
+                 AND b.old_is_configured = (c->>'old_is_configured')::boolean
+                 AND b.new_is_configured = (c->>'new_is_configured')::boolean
+                 AND b.edit_source = COALESCE(c->>'edit_source', 'cell'))) THEN
+            RAISE EXCEPTION 'operation_id payload conflict';
+        END IF;
+        RETURN jsonb_build_object('success', true, 'idempotent', true,
+                                  'operation_id', p_operation_id, 'written', jsonb_array_length(p_changes));
     END IF;
     IF NOT FOUND THEN
         INSERT INTO public.matrix_submit_operation(operation_id, status, attempts, created_by)
@@ -120,6 +131,15 @@ BEGIN
             model_name := trim(change->>'product_name');
             old_value := COALESCE((change->>'old_is_configured')::boolean, false);
             new_value := COALESCE((change->>'new_is_configured')::boolean, false);
+            IF change ? 'kb_version' AND (
+                kb_row.content_version IS DISTINCT FROM (change->>'kb_version')::integer
+                OR to_jsonb(kb_row)->>'kb_scope' IS DISTINCT FROM 'formal'
+                OR to_jsonb(kb_row)->>'review_status' = 'deleting'
+                OR old_value IS DISTINCT FROM EXISTS (
+                    SELECT 1 FROM regexp_split_to_table(before_products, '[,，]') model
+                    WHERE trim(model) = model_name)) THEN
+                RAISE EXCEPTION 'knowledge version conflict for %/%', wiki_id, model_name;
+            END IF;
             IF model_name = '' OR NOT EXISTS (
                 SELECT 1 FROM public.matrix_column WHERE product_name = model_name
             ) THEN
@@ -195,8 +215,8 @@ BEGIN
                       FROM deltas d
                      WHERE d.enabled = true
                        AND NOT EXISTS (
-                           SELECT 1 FROM deltas off
-                            WHERE off.model_key = d.model_key AND off.enabled = false
+                           SELECT 1 FROM deltas disabled
+                            WHERE disabled.model_key = d.model_key AND disabled.enabled = false
                        )
               ) candidates
              ORDER BY model_key, display_name
@@ -231,11 +251,11 @@ BEGIN
                 'source', CASE source_code WHEN 'new_product_entry' THEN '新品录入' ELSE '机型矩阵管理' END,
                 'source_code', source_code,
                 'operation_id', p_operation_id,
-                'before', jsonb_build_object('products', before_products),
-                'after', jsonb_build_object('products', COALESCE(after_products, '')),
+                'before', to_jsonb(kb_row) || jsonb_build_object('products', before_products),
+                'after', to_jsonb(kb_row) || jsonb_build_object('product_name', COALESCE(after_products, ''), 'products', COALESCE(after_products, ''), 'content_version', committed),
                 'changed_fields', jsonb_build_array('products')
             )
-        ) ON CONFLICT DO NOTHING;
+        );
         changed_ids := changed_ids || to_jsonb(wiki_id);
     END LOOP;
 

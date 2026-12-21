@@ -3,10 +3,25 @@
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 
 def env_flag(name):
     return str(os.environ.get(name) or '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+def configured_secret(name):
+    """Read an optional protected secret file, allowing rotation without restart."""
+    filename = str(os.environ.get(name + '_FILE') or '').strip()
+    if not filename:
+        return str(os.environ.get(name) or '').strip()
+    try:
+        value = Path(filename).read_text(encoding='utf-8').strip()
+        if not value:
+            raise ValueError()
+        return value
+    except (OSError, UnicodeError, ValueError):
+        raise RuntimeError('Configured service secret file is missing or invalid') from None
 
 
 def is_test_process():

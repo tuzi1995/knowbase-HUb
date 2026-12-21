@@ -526,6 +526,10 @@ class MemoryReleaseRepository:
                          and row.get("question_wiki_id") == str(question_wiki_id)
                          and row.get("target_model") == str(target_model)), None)
         if existing:
+            if (existing.get('created_by') != actor or existing.get('before') != before
+                    or existing.get('after') != after or existing.get('change_type') != change_type
+                    or existing.get('source_module') != source_module):
+                raise ReleaseConflict('待上线编号已用于其他变更', code='operation_id_conflict')
             return deepcopy(existing)
         row = {
             "record_id": f"PM-{uuid.uuid4().hex}",
@@ -560,6 +564,8 @@ class MemoryReleaseRepository:
             if not wiki_id or not model_id:
                 continue
             model = self.models.get(model_id) or {}
+            if 'kb_version' in change and model.get('release_status') != 'pending_release':
+                raise ReleaseConflict('型号状态已变化，请重新预览', code='model_state_changed')
             if model.get("release_status") != "pending_release" and model_id not in set(pending_model_ids or []):
                 continue
             created.append(self._record_pending_modification(
@@ -624,6 +630,9 @@ class MemoryReleaseRepository:
                    "release_version": int(model.get("release_version") or 0), "association_version": int(model.get("association_version") or 0),
                    "publishable_pending": publishable, "latest_formal_kbs": sorted(set(latest_formal)), "blocked": blocked,
                    "draft_kbs": sorted(set(drafts)), "public_impact_models": impacts, "safe_to_publish": not blocked}
+        preview["pending_matrix"] = sorted((row['record_id'], row.get('source_operation_id'))
+            for row in self.pending_modifications if row.get('target_model') == model_id
+            and row.get('status') == 'pending_release')
         preview["digest"] = _digest(preview)
         return preview
 
@@ -632,8 +641,9 @@ class MemoryReleaseRepository:
         if not idempotency_key: raise ValueError("缺少 idempotency_key")
         if idempotency_key in self.idempotency:
             existing = self.batches[self.idempotency[idempotency_key]]
-            if existing.get("model_id") != model_id:
-                raise ReleaseConflict("幂等键已被其他型号使用", code="idempotency_key_conflict")
+            if (existing.get("model_id") != model_id or existing.get('operator') != operator
+                    or existing.get('preview_digest') != preview_digest):
+                raise ReleaseConflict("操作编号已用于其他型号、预览或操作者", code="idempotency_key_conflict")
             return deepcopy(existing)
         before_state = self.export_state(); batch_id = f"RB-{uuid.uuid4().hex}"; started_at = _utc_now()
         try:
@@ -701,6 +711,8 @@ class MemoryReleaseRepository:
         row = self.applications.get(str(request_id or ""));
         if not row: return None
         model = self.models[row["model_id"]]
+        if model.get('current_application_id') != row['request_id']:
+            raise ReleaseConflict('申请版本已变化', code='stale_application')
         if row["status"] not in {"pending_release", "released"} or model["release_status"] not in {"pending_release", "released"}:
             raise ReleaseConflict("只有待上线或已上线申请可以取消", code="application_not_cancellable")
         row.update({"status": "release_cancelled", "release_status": "release_cancelled", "cancelled_at": _utc_now(), "cancelled_by": actor, "cancel_reason": str(reason or ""), "updated_at": _utc_now()}); model.update({"release_status": "release_cancelled", "updated_at": _utc_now()})
@@ -734,6 +746,8 @@ class MemoryReleaseRepository:
     def reapply(self, request_id, actor="system", reason=""):
         old = self.application(request_id)
         if not old or old.get("status") != "release_cancelled": return None
+        if self.models[old['model_id']].get('current_application_id') != old['request_id']:
+            raise ReleaseConflict('申请版本已变化', code='stale_application')
         return self.start_application(old["model_id"], actor=actor, reason=reason or "取消后重新申请")
 
     def cancel(self, request_id): return self.cancel_application(request_id)
@@ -831,11 +845,68 @@ class PostgresReleaseRepository:
             cur.execute("INSERT INTO public.product_release_domain_state(singleton_id,state_json,revision) VALUES (1,'{}'::jsonb,0) RETURNING state_json"); row = cur.fetchone()
         return MemoryReleaseRepository(row["state_json"] or {})
 
+    @staticmethod
+    def _locked_kb(cur, kb_id):
+        cur.execute("SELECT to_jsonb(k) AS data FROM public.knowledge_base_v1 k "
+                    "WHERE question_wiki_id=%s FOR UPDATE", (kb_id,))
+        row = cur.fetchone()
+        return row['data'] if row else None
+
+    @staticmethod
+    def _require_baseline(row, version):
+        if (type(version) is not int or version < 0 or (row is None and version != 0)
+                or (row is not None and (row.get('content_version') != version or version == 0
+                    or row.get('kb_scope') != 'formal' or row.get('review_status') == 'deleting'))):
+            raise ReleaseConflict('正式知识版本已变化，请重新核对', code='stale_kb_baseline')
+
     def _run(self, method, *args, materialize=False, materialize_change=False, **kwargs):
         conn = self._connect(); conn.autocommit = False
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("new-product-release-domain",)); repository = self._state(cur); result = getattr(repository, method)(*args, **kwargs)
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("new-product-release-domain",))
+                repository = self._state(cur)
+                strict_change = materialize_change and args[1].get('_multi_account')
+                if strict_change or materialize or method == 'record_matrix_changes':
+                    cur.execute("SET LOCAL lock_timeout = '5s'")
+                    cur.execute('LOCK TABLE public.knowledge_base_v1 IN SHARE ROW EXCLUSIVE MODE')
+                if strict_change:
+                    kb_id, payload = args
+                    op = payload['operation_id']
+                    digest = _digest([kb_id, payload])
+                    cur.execute('SELECT actor,request_digest,result FROM public.kb_operation_receipt WHERE operation_id=%s', (op,))
+                    prior = cur.fetchone()
+                    if prior:
+                        if prior['actor'] != payload['actor'] or prior['request_digest'] != digest:
+                            raise ReleaseConflict('操作编号已用于其他变更', code='operation_id_conflict')
+                        return dict(prior['result'], idempotent=True)
+                    row = self._locked_kb(cur, kb_id)
+                    self._require_baseline(row, payload.get('baseline_content_version'))
+                    if bool(row) == payload['is_create']:
+                        raise ReleaseConflict('知识状态已变化', code='stale_kb_baseline')
+                    if row:
+                        baseline = {k:v for k,v in row.items() if k in FORMAL_CONTENT_FIELDS | {'product_name'}}
+                        payload = dict(payload, baseline_snapshot=baseline)
+                        if not repository._pending_for_kb(kb_id, {'pending_release','blocked'}):
+                            repository.kbs.pop(kb_id, None)
+                        current = repository.seed_formal_kb(kb_id, baseline, row['content_version'])
+                        if current['content_version'] != row['content_version']:
+                            raise ReleaseConflict('待上线版本基线过期', code='stale_kb_baseline')
+                        args = kb_id, payload
+                if method == 'record_matrix_changes':
+                    for change in args[0]:
+                        if 'kb_version' in change:
+                            self._require_baseline(self._locked_kb(cur, change['question_wiki_id']), change['kb_version'])
+                if materialize:
+                    if repository.batch_by_idempotency(kwargs['idempotency_key']):
+                        return repository.release_model(*args, **kwargs)
+                    for association in repository._model_associations(args[0]):
+                        kb_id = association['kb_id']
+                        kb = repository.kbs.get(kb_id) or {}
+                        self._require_baseline(self._locked_kb(cur, kb_id), kb.get('content_version', 0))
+                result = getattr(repository, method)(*args, **kwargs)
+                if strict_change:
+                    cur.execute('INSERT INTO public.kb_operation_receipt(operation_id,actor,request_digest,result) '
+                                'VALUES(%s,%s,%s,%s)', (op, payload['actor'], digest, Json(result)))
                 if materialize: self._materialize_release(cur, repository, result)
                 if materialize_change and result.get("effect_mode") == "immediate":
                     self._materialize_immediate(cur, repository, result)
@@ -889,7 +960,7 @@ class PostgresReleaseRepository:
                 record["before"] = before_snapshot
                 record["after"] = after_snapshot
                 cur.execute(
-                    "SELECT question, answer, product_category_name, product_name FROM public.knowledge_base_v1 "
+                    "SELECT question, answer, product_category_name, product_name, content_version, review_status FROM public.knowledge_base_v1 "
                     "WHERE question_wiki_id=%s LIMIT 1",
                     (kb_id,),
                 )
@@ -906,6 +977,17 @@ class PostgresReleaseRepository:
                         product_names.append(model_id)
                 else:
                     product_names = [name for name in product_names if name != model_id]
+                if not kb_row or kb_row.get('review_status') == 'deleting':
+                    raise ReleaseConflict('正式知识不存在或已标记删除', code='stale_kb_baseline')
+                version = int(kb_row.get('content_version') or (kb or {}).get('content_version') or 0) + 1
+                self._upsert_available(cur, 'knowledge_base_v1', {
+                    'question_wiki_id': kb_id, 'product_name': ', '.join(product_names),
+                    'content_version': version, 'update_time': _utc_now(),
+                    'question': kb_row['question'], 'answer': kb_row['answer'],
+                    'product_category_name': kb_row['product_category_name'],
+                }, ('question_wiki_id',))
+                if kb:
+                    kb['content_version'] = version
                 if kb:
                     kb.setdefault("snapshot", {})["product_name"] = ", ".join(product_names)
                 self._upsert_available(cur, "product_matrix", {
@@ -932,7 +1014,7 @@ class PostgresReleaseRepository:
                 "release_status": "released", "content_version": int((kb or {}).get("content_version") or record.get("content_version") or 0),
                 "migration_batch_id": batch["batch_id"],
             })
-            if kb:
+            if kb and not pending_record:
                 self._upsert_available(cur, "knowledge_base_v1", snapshot, ("question_wiki_id",))
             self._insert_required_kb_modification(cur, {
                 "kb_id": record["kb_id"], "question_wiki_id": record["kb_id"],
@@ -1394,8 +1476,13 @@ class ProductReleaseService:
             key = str(payload.get("idempotency_key") or payload.get("request_id") or "").strip()
             existing = self.repository.batch_by_idempotency(key) if key else None
             if existing:
-                if existing.get("model_id") != model_id:
-                    return self._blocked("publish", "幂等键已被其他型号使用", 409, code="idempotency_key_conflict")
+                try:
+                    digest = self._token_claims(token).get('digest')
+                except Exception:
+                    digest = None
+                if (existing.get('model_id') != model_id or not digest or existing.get('preview_digest') != digest
+                        or existing.get('operator') != str(payload.get('requested_by') or payload.get('actor') or 'system')):
+                    return self._blocked("publish", "操作编号已用于其他型号、预览或操作者", 409, code="idempotency_key_conflict")
                 request = {"request_id": key, "model_id": model_id,
                            "status": "released", "release_status": "released", "batch_id": existing["batch_id"]}
                 return {"ok": True, "idempotent": True, "request": request, "batch": existing,

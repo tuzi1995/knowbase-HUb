@@ -8,7 +8,15 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 RUNTIME_FILES = (
+    "production_runtime.py",
+    "production_server.py",
     "server.py",
+    "account_routes.py",
+    "account_policy.py",
+    "account_store.py",
+    "matrix_versioning.py",
+    "multi_account_readiness.py",
+    "interprocess_lock.py",
     "scoring_logic.py",
     "llm_score_evaluator.py",
     "matrix_submit_validation.py",
@@ -18,7 +26,6 @@ RUNTIME_FILES = (
     "clone_difference_rules.py",
     "prompt_runtime.py",
     "runtime_safety.py",
-    "production_runtime.py",
     "new_product_release.py",
     "product_categories.py",
     "business_config.py",
@@ -28,16 +35,20 @@ RUNTIME_FILES = (
 
 FRONTEND_FILES = (
     "index.html", "app_v8.js", "styles.css", "extra_styles.css",
+    "account_management.js", "clone-review-polish.css",
     "design-system.css", "scroll-performance.css", "loading-states.css",
     "loading-manager.js", "login_bootstrap.js",
     "platform_intro.html", "platform_intro.css",
-    "comparison_matrix.js", "clone-review-polish.css",
+    "comparison_matrix.js",
 )
 
 RELEASE_SCRIPT_FILES = (
     "Scripts/migrate_parameter_check_postgres.py",
     "Scripts/primary_db_sync.py",
     "Scripts/retire_kb_v1_t1.py",
+    "Scripts/migrate_multi_account.sql",
+    "Scripts/prepare_multi_account.py",
+    "🗄️ 数据库/SQL脚本/20260911_preserve_kb_products_on_matrix_submit.sql",
 )
 
 # Only immutable dependency input is packaged here. Business state stays on
@@ -85,6 +96,8 @@ def validate_runtime_inputs(workspace_root):
 
     modules = {Path(name).stem for name in RUNTIME_FILES}
     for name in (*RUNTIME_FILES, *RELEASE_SCRIPT_FILES):
+        if not name.endswith(".py"):
+            continue
         tree = ast.parse((project_root / name).read_text(encoding="utf-8"), filename=name)
         for node in ast.walk(tree):
             imports = []

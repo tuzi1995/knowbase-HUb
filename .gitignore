@@ -108,3 +108,6 @@ qa_cache/
 *.db-wal
 *.db-shm
 *.db-journal
+
+# Local production descriptor pointer
+KnowledgeBaseTool_Local/.kmatrix-production-path

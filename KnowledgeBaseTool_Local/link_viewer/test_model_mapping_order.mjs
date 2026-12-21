@@ -18,8 +18,8 @@ class Element {
   append(element) { this.children.push(element); }
   replaceChildren(element) { this.options = [element]; }
   add(element) { this.options.push(element); }
-  addEventListener() {}
   setAttribute() {}
+  addEventListener() {}
   querySelector() { return null; }
   scrollIntoView() {}
 }

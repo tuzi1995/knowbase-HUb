@@ -52,9 +52,9 @@ export default defineConfig({
     port: 3000,
     open: false,
     proxy: {
-      '/api': { target: 'http://127.0.0.1:8085', changeOrigin: true },
-      '/login': { target: 'http://127.0.0.1:8085', changeOrigin: true },
-      '/logout': { target: 'http://127.0.0.1:8085', changeOrigin: true }
+      '/api': { target: 'http://127.0.0.1:8085', changeOrigin: false },
+      '/login': { target: 'http://127.0.0.1:8085', changeOrigin: false },
+      '/logout': { target: 'http://127.0.0.1:8085', changeOrigin: false }
     }
   }
 });

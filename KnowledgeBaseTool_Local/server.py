@@ -35,15 +35,19 @@ from email.header import decode_header
 from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 from urllib.parse import urljoin, urlparse
-from flask import Flask, request, jsonify, send_from_directory, send_file, Response, stream_with_context
+from flask import Flask, g, request, jsonify, send_from_directory, send_file, Response, stream_with_context, session
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import func, or_, desc, asc, case, text
+from sqlalchemy.orm.exc import StaleDataError
+from sqlalchemy.exc import IntegrityError
+import matrix_versioning
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 import io
 import math
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.exceptions import BadRequest
 from werkzeug.utils import secure_filename
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from scoring_logic import LLMScorer, calculate_product_overlap, load_scoring_config, save_scoring_config, load_ai_config, save_ai_config, normalize_chat_completions_url
@@ -82,6 +86,7 @@ from kb_v1_sync import SYNC_FIELDS, create_import_snapshot, get_snapshot, get_sy
 from runtime_safety import (
     assert_external_write_allowed as _shared_assert_external_write_allowed,
     env_flag as _shared_env_flag,
+    configured_secret as _configured_secret,
     is_temporary_path as _shared_is_temporary_path,
     path_is_within as _shared_path_is_within,
     is_test_process as _shared_is_test_process,
@@ -219,6 +224,13 @@ _MATRIX_CLONE_SCAN_BATCHES = set()
 _MATRIX_CLONE_SCAN_BATCHES_LOCK = threading.Lock()
 
 
+_MATRIX_CLONE_FILE_LOCKS = {}
+
+
+def _clone_task_lock_path(batch_id):
+    return str(_DB_PATH) + '.clone-' + hashlib.sha256(str(batch_id).encode()).hexdigest() + '.lock'
+
+
 def _claim_matrix_clone_scan(batch_id):
     batch_id = str(batch_id or '').strip()
     if not batch_id:
@@ -226,20 +238,41 @@ def _claim_matrix_clone_scan(batch_id):
     with _MATRIX_CLONE_SCAN_BATCHES_LOCK:
         if batch_id in _MATRIX_CLONE_SCAN_BATCHES:
             return False
+        if app.config.get('MULTI_ACCOUNT_ENABLED'):
+            import interprocess_lock
+            lock = interprocess_lock.acquire(_clone_task_lock_path(batch_id))
+            if lock is None:
+                return False
+            _MATRIX_CLONE_FILE_LOCKS[batch_id] = lock
         _MATRIX_CLONE_SCAN_BATCHES.add(batch_id)
     return True
 
 
 def _release_matrix_clone_scan(batch_id):
+    batch_id = str(batch_id or '').strip()
     with _MATRIX_CLONE_SCAN_BATCHES_LOCK:
-        _MATRIX_CLONE_SCAN_BATCHES.discard(str(batch_id or '').strip())
+        _MATRIX_CLONE_SCAN_BATCHES.discard(batch_id)
+        lock = _MATRIX_CLONE_FILE_LOCKS.pop(batch_id, None)
+        if lock:
+            lock.close()
 
 
 def _matrix_clone_scan_is_active(batch):
-    if not batch or batch.status != 'scanning':
+    if not batch:
+        return False
+    if not app.config.get('MULTI_ACCOUNT_ENABLED') and batch.status != 'scanning':
         return False
     with _MATRIX_CLONE_SCAN_BATCHES_LOCK:
-        return batch.batch_id in _MATRIX_CLONE_SCAN_BATCHES
+        if batch.batch_id in _MATRIX_CLONE_SCAN_BATCHES:
+            return True
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        import interprocess_lock
+        lock = interprocess_lock.acquire(_clone_task_lock_path(batch.batch_id))
+        if lock is None:
+            return True
+        lock.close()
+        return False
+    return False
 
 
 def _set_matrix_clone_progress(operation_id, *, status='running', phase='准备中', completed=0,
@@ -395,9 +428,9 @@ def _is_internal_kb_read_authorized(remote_addr, presented_token=''):
     except ValueError:
         return False
 
-    configured_token = str(os.environ.get('KMATRIX_INTERNAL_READ_TOKEN') or '').strip()
+    configured_token = _configured_secret('KMATRIX_INTERNAL_READ_TOKEN')
     if not configured_token:
-        return True
+        return not app.config.get('MULTI_ACCOUNT_ENABLED')
     return hmac.compare_digest(configured_token, str(presented_token or '').strip())
 
 
@@ -815,6 +848,11 @@ class ProductMatrix(db.Model):
     answer_content = db.Column(db.Text)
     update_time = db.Column(db.String(50))
     product_category = db.Column(db.String(100))
+    # Monotonic optimistic-concurrency token for shared matrix work data.
+    # Legacy rows default to version 1 when the reviewed migration is applied.
+    matrix_version = db.Column(db.Integer, nullable=False, default=1, server_default="1")
+
+    __mapper_args__ = {'version_id_col': matrix_version}
 
     __table_args__ = (
         db.UniqueConstraint('question_wiki_id', 'product_name', name='unique_matrix_item'),
@@ -1569,6 +1607,7 @@ def init_db():
     with app.app_context():
         db.create_all()
         comparison_matrix_migration.upgrade(db, COMPARISON_MODELS)
+        matrix_versioning.upgrade(db.engine)
         _ensure_password_hash_runtime()
         init_knowledge_graph_schema(_DB_PATH)
         cur_con = None
@@ -1880,7 +1919,7 @@ def dispatch_kb_v1_sync_event(sync_id):
         os.environ.get('KB_CONTENT_DETECTION_SYNC_URL')
         or 'http://127.0.0.1:8787/api/integrations/knowbase-hub/import-sync'
     ).strip()
-    token = str(os.environ.get('KMATRIX_INTERNAL_READ_TOKEN') or '').strip()
+    token = _configured_secret('KMATRIX_INTERNAL_READ_TOKEN')
     payload = {
         'sync_id': event['sync_id'], 'snapshot_id': event['snapshot_id'],
         'snapshot_hash': event['snapshot_hash'], 'added_count': len(event['added_ids']),
@@ -1902,10 +1941,25 @@ def dispatch_kb_v1_sync_event(sync_id):
 
 @app.route('/login', methods=['POST'])
 def login():
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ('username', 'password')):
+        return jsonify(success=False, message='Invalid credentials'), 401
     user = User.query.filter_by(username=data.get('username')).first()
     if user and check_password_hash(user.password_hash, data.get('password')):
+        if app.config.get('MULTI_ACCOUNT_ENABLED', False):
+            import account_store
+            try:
+                account_profile = account_store.profile(_DB_PATH, user.id)
+            except Exception:
+                app.logger.exception('account profile unavailable')
+                return jsonify({'success': False, 'message': '账号服务不可用'}), 503
+            if not account_profile or not account_profile['active']:
+                return jsonify({'success': False, 'message': 'Invalid credentials'}), 401
+            session.clear()
+            session['account_session_version'] = account_profile['session_version']
         login_user(user)
+        if app.config.get('MULTI_ACCOUNT_ENABLED'):
+            session.permanent = True
         return jsonify({'success': True, 'username': user.username})
     return jsonify({'success': False, 'message': 'Invalid credentials'}), 401
 
@@ -1918,6 +1972,11 @@ def logout():
 @app.route('/api/status')
 def status():
     if current_user.is_authenticated:
+        if app.config.get('MULTI_ACCOUNT_ENABLED', False):
+            import account_store
+            account_profile = g.account_profile
+            return jsonify({'logged_in': True, 'username': current_user.username,
+                            'role': account_profile['role'], 'permissions': account_profile['permissions']})
         return jsonify({'logged_in': True, 'username': current_user.username})
     return jsonify({'logged_in': False})
 
@@ -2038,6 +2097,32 @@ _NEW_PRODUCT_RELEASE_SERVICE = ProductReleaseService(
 )
 
 
+def _release_user_payload():
+    """Bind every human identity field before dispatch to release services."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise BadRequest('请求必须是 JSON 对象')
+    payload = dict(payload)
+    for field in ('actor', 'requested_by', 'confirmed_by'):
+        payload[field] = current_user.username
+    payload.pop('_multi_account', None)
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        if request.url_rule.rule in ('/api/kb/<kb_id>/changes', '/api/kb/<kb_id>/pending-changes'):
+            if (type(payload.get('is_create')) is not bool or type(payload.get('baseline_content_version')) is not int
+                    or not isinstance(payload.get('snapshot'), dict)
+                    or not isinstance(payload.get('operation_id'), str)
+                    or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', payload['operation_id'])):
+                raise BadRequest('请提供知识基准版本、操作编号和内容')
+            payload['_multi_account'] = True
+            allowed = _kb_all_fields_allowlist() - {'question_wiki_id', 'review_status'}
+            payload['snapshot'] = {k:v for k,v in payload['snapshot'].items() if k in allowed}
+            payload['source_module'] = '知识库管理平台'
+        if request.path.endswith(('/publish', '/release')):
+            if not payload.get('idempotency_key') or payload.get('public_kb_confirmed') is not True:
+                raise BadRequest('请确认发布影响并提供操作编号')
+    return payload
+
+
 @app.route('/api/new-product-release/capabilities', methods=['GET'])
 @login_required
 def api_new_product_release_capabilities():
@@ -2049,6 +2134,12 @@ def api_new_product_release_capabilities():
 @login_required
 def api_new_product_release_workspace():
     payload = _NEW_PRODUCT_RELEASE_SERVICE.workspace_state()
+    if app.config.get('MULTI_ACCOUNT_ENABLED') and g.account_profile['role'] == 'member':
+        import account_policy
+        if not account_policy.permits(g.account_profile, 'modification_records.view'):
+            payload.pop('pending_records', None)
+            payload.pop('pending_modification_records', None)
+        payload.pop('outbox', None)
     return jsonify(payload)
 
 
@@ -2065,9 +2156,7 @@ def api_new_product_release_model_preview(model_id):
 @app.route('/api/new-product-release/models/<model_id>/publish', methods=['POST'])
 @login_required
 def api_new_product_release_model_publish(model_id):
-    payload = request.get_json(silent=True) or {}
-    payload.setdefault('actor', current_user.username)
-    payload.setdefault('requested_by', current_user.username)
+    payload = _release_user_payload()
     result = _NEW_PRODUCT_RELEASE_SERVICE.publish(payload, model_id=model_id)
     if not result['ok']:
         return jsonify(result), result.get('status_code', 403)
@@ -2087,9 +2176,8 @@ def api_new_product_release_publish():
 @app.route('/api/new-product-release/models/<model_id>/cancel', methods=['POST'])
 @login_required
 def api_new_product_release_model_cancel(model_id):
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     request_id = payload.get('request_id') or payload.get('id')
-    payload['actor'] = current_user.username
     result = _NEW_PRODUCT_RELEASE_SERVICE.cancel(request_id, model_id=model_id, payload=payload)
     if not result['ok']:
         return jsonify(result), result.get('status_code', 403)
@@ -2109,9 +2197,8 @@ def api_new_product_release_cancel():
 @app.route('/api/new-product-release/models/<model_id>/reapply', methods=['POST'])
 @login_required
 def api_new_product_release_model_reapply(model_id):
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     request_id = payload.get('request_id') or payload.get('id')
-    payload['actor'] = current_user.username
     result = _NEW_PRODUCT_RELEASE_SERVICE.reapply(request_id, model_id=model_id, payload=payload)
     if not result['ok']:
         return jsonify(result), result.get('status_code', 403)
@@ -2131,7 +2218,7 @@ def api_new_product_release_reapply():
 @app.route('/api/new-product-release/outbox/retry', methods=['POST'])
 @login_required
 def api_new_product_release_outbox_retry():
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     batch_id = payload.get('batch_id') or payload.get('id')
     result = _NEW_PRODUCT_RELEASE_SERVICE.retry_outbox(batch_id)
     if not result['ok']:
@@ -2156,7 +2243,7 @@ def api_new_product_release_reconcile():
 def api_release_models():
     if request.method == 'GET':
         return jsonify({'ok': True, 'models': _catalog_release_rows()})
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     model_id = str(payload.get('model_id') or payload.get('model') or payload.get('name') or '').strip()
     category = str(payload.get('category') or payload.get('category_name') or '').strip()
     requested_status = str(payload.get('release_status') or 'pending_release').strip()
@@ -2197,7 +2284,7 @@ def api_release_models():
 @app.route('/api/models/<model_id>', methods=['PATCH'])
 @login_required
 def api_release_model_patch(model_id):
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     requested_status = payload.get('release_status')
     if requested_status is not None:
         current = next((item for item in _catalog_release_rows() if item['model_id'] == model_id), None)
@@ -2224,8 +2311,7 @@ def api_release_model_cancel(model_id):
     request_id = model.get('current_application_id')
     if not request_id:
         return jsonify({'ok': False, 'code': 'release_application_not_found'}), 404
-    payload = request.get_json(silent=True) or {}
-    payload['actor'] = current_user.username
+    payload = _release_user_payload()
     result = _NEW_PRODUCT_RELEASE_SERVICE.cancel(request_id, model_id=model_id, payload=payload)
     return (jsonify(result), result.get('status_code', 403)) if not result.get('ok') else jsonify(result)
 
@@ -2233,7 +2319,7 @@ def api_release_model_cancel(model_id):
 @app.route('/api/models/<model_id>/release-applications', methods=['POST'])
 @login_required
 def api_release_model_new_application(model_id):
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     try:
         result = _NEW_PRODUCT_RELEASE_SERVICE.create_application(
             model_id, actor=current_user.username, reason=str(payload.get('reason') or '')
@@ -2253,9 +2339,7 @@ def api_release_model_preview_alias(model_id):
 @app.route('/api/models/<model_id>/release', methods=['POST'])
 @login_required
 def api_release_model_release_alias(model_id):
-    payload = request.get_json(silent=True) or {}
-    payload.setdefault('actor', current_user.username)
-    payload.setdefault('requested_by', current_user.username)
+    payload = _release_user_payload()
     result = _NEW_PRODUCT_RELEASE_SERVICE.publish(payload, model_id=model_id)
     return (jsonify(result), result.get('status_code', 403)) if not result.get('ok') else jsonify(result)
 
@@ -2263,7 +2347,7 @@ def api_release_model_release_alias(model_id):
 @app.route('/api/new-products', methods=['POST'])
 @login_required
 def api_new_products():
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     model_id = str(payload.get('model_id') or '').strip()
     if not model_id:
         return jsonify({'ok': False, 'code': 'model_id_required'}), 400
@@ -2301,11 +2385,10 @@ def api_release_batch_sync_status(batch_id):
 @app.route('/api/kb/<kb_id>/changes', methods=['POST'])
 @login_required
 def api_new_product_release_kb_change(kb_id):
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     context_error = _kd_validate_save_context(payload, kb_id, bool(payload.get('is_create')))
     if context_error is not None:
         return context_error
-    payload['actor'] = current_user.username
     result = _NEW_PRODUCT_RELEASE_SERVICE.save_change(kb_id, payload)
     return (jsonify(result), result.get('status_code', 409)) if not result.get('ok') else jsonify(result)
 
@@ -2313,9 +2396,8 @@ def api_new_product_release_kb_change(kb_id):
 @app.route('/api/kb/<kb_id>/pending-changes', methods=['POST'])
 @login_required
 def api_new_product_release_pending_change(kb_id):
-    payload = request.get_json(silent=True) or {}
+    payload = _release_user_payload()
     payload['effect_mode'] = 'with_model_release'
-    payload['actor'] = current_user.username
     result = _NEW_PRODUCT_RELEASE_SERVICE.save_change(kb_id, payload)
     return (jsonify(result), result.get('status_code', 409)) if not result.get('ok') else jsonify(result)
 
@@ -2323,8 +2405,7 @@ def api_new_product_release_pending_change(kb_id):
 @app.route('/api/pending-changes/<pending_id>/replace', methods=['POST'])
 @login_required
 def api_new_product_release_replace_pending(pending_id):
-    payload = request.get_json(silent=True) or {}
-    payload['actor'] = current_user.username
+    payload = _release_user_payload()
     result = _NEW_PRODUCT_RELEASE_SERVICE.replace_pending(pending_id, payload)
     return (jsonify(result), result.get('status_code', 409)) if not result.get('ok') else jsonify(result)
 
@@ -2332,8 +2413,7 @@ def api_new_product_release_replace_pending(pending_id):
 @app.route('/api/pending-changes/<pending_id>/cancel', methods=['POST'])
 @login_required
 def api_new_product_release_cancel_pending(pending_id):
-    payload = request.get_json(silent=True) or {}
-    payload['actor'] = current_user.username
+    payload = _release_user_payload()
     result = _NEW_PRODUCT_RELEASE_SERVICE.cancel_pending(pending_id, payload)
     return (jsonify(result), result.get('status_code', 409)) if not result.get('ok') else jsonify(result)
 
@@ -8591,6 +8671,30 @@ def _write_kb_revision_logs(client, records):
     _require_kb_write_response(response, '写入修改记录')
 
 
+def _kb_operation_receipt(client, operation_id, result=None):
+    """Called inside the locked KB transaction, including tag-only changes."""
+    if not app.config.get('MULTI_ACCOUNT_ENABLED'):
+        return None
+    payload = json.dumps([request.path, request.get_json()], ensure_ascii=False,
+                         sort_keys=True, separators=(',', ':'))
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    if result is not None:
+        client._execute_query(
+            'INSERT INTO public.kb_operation_receipt(operation_id,actor,request_digest,result) '
+            'VALUES (%s,%s,%s,%s::jsonb)',
+            [operation_id, current_user.username, digest, json.dumps(result)], fetch=False)
+        return None
+    rows = client._execute_query(
+        'SELECT actor,request_digest,result FROM public.kb_operation_receipt WHERE operation_id=%s',
+        [operation_id])
+    if not rows:
+        return None
+    row = rows[0]
+    if row['actor'] != current_user.username or row['request_digest'] != digest:
+        return jsonify(success=False, code='operation_id_conflict', message='操作编号已用于其他用户或内容'), 409
+    return jsonify(**row['result'], idempotent=True, success=True, operation_id=operation_id)
+
+
 @app.route('/api/kb/update', methods=['POST'])
 @login_required
 def update_kb_item():
@@ -8619,6 +8723,16 @@ def update_kb_item():
     except (TypeError, ValueError):
         return jsonify({'success': False, 'message': 'base_version 必须是整数'}), 400
     strict_version = raw_payload.get('strict_version') is True
+    if app.config.get('MULTI_ACCOUNT_ENABLED') and 'question_wiki_id' in raw_payload:
+        target = raw_payload['question_wiki_id']
+        if target is not None and (not isinstance(target, str) or (target and not target.strip())):
+            return jsonify(success=False, message='知识编号无效'), 400
+    if app.config.get('MULTI_ACCOUNT_ENABLED', False) and raw_payload.get('question_wiki_id'):
+        strict_version = True
+        if type(raw_payload.get('base_version')) is not int or base_version < 1:
+            return jsonify(success=False, message='必须提供有效的 base_version，请重新加载'), 400
+        if conflict_resolution in ('force', 'conflict_forced'):
+            return jsonify({'success': False, 'message': '多人模式不允许强制覆盖，请核对最新内容'}), 409
     if strict_version and base_version is None:
         return jsonify({'success': False, 'message': '严格写入必须提供 base_version'}), 400
     raw_confirmed_references = raw_payload.get('confirmed_references')
@@ -8724,6 +8838,9 @@ def update_kb_item():
         if (error := _kb_revision_client_error(client)) is not None:
             return error
         client.begin_kb_revision_transaction()
+        receipt = _kb_operation_receipt(client, operation_id)
+        if receipt is not None:
+            return receipt
         try:
             confirmed_references = _kb_confirmed_references(client, raw_confirmed_references)
         except ValueError as exc:
@@ -8741,6 +8858,8 @@ def update_kb_item():
             columns='question_wiki_id,committed_version,change_meta', page_size=2, use_formal=False,
         )
         if existing_ops:
+            if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                return jsonify(success=False, message='旧操作编号无法验证，请核对后重试'), 409
             duplicate_task_id = str(raw_payload.get('duplicate_check_task_id') or '').strip()
             previous_meta = _extract_change_meta(existing_ops[0].get('change_meta')) or {}
             if duplicate_task_id and previous_meta.get('duplicate_check_task_id') != duplicate_task_id:
@@ -8807,6 +8926,9 @@ def update_kb_item():
                     'message': f'未找到待编辑记录（question_wiki_id={kb_id}），已阻止保存以避免产生无效修改记录。'
                 }), 404
 
+            if app.config.get('MULTI_ACCOUNT_ENABLED') and (before_row.get('review_status') == 'deleting'
+                    or type(before_row.get('content_version')) is not int):
+                return jsonify(success=False, conflict=True, message='知识已标记删除或缺少可信版本'), 409
             if has_requested_tags:
                 before_tags = _kb_batch_fetch_tags_by_id(client, [kb_id]).get(kb_id, [])
 
@@ -8902,6 +9024,17 @@ def update_kb_item():
         if kb_id and isinstance(before_row, dict) and not content_changed_fields:
             if tags_changed:
                 _kb_batch_replace_tags(client, {kb_id: requested_tags})
+                if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                    response = _require_kb_write_response(client.update('knowledge_base_v1',
+                        {'content_version': base_version + 1}, {'question_wiki_id': f'eq.{kb_id}',
+                         'content_version': f'eq.{base_version}'}, returning=True), '保存标签版本')
+                    if len(response.json() or []) != 1:
+                        return jsonify(success=False, conflict=True, message='标签已变化'), 409
+                    before_row['content_version'] = base_version + 1
+            if tags_changed or app.config.get('MULTI_ACCOUNT_ENABLED'):
+                _kb_operation_receipt(client, operation_id, dict(question_wiki_id=kb_id,
+                    content_version=before_row.get('content_version'), no_change=True,
+                    tags_saved=has_requested_tags, mod_log_ok=True))
                 client.commit_deferred_transaction()
             return jsonify({
                 'success': True,
@@ -8989,6 +9122,9 @@ def update_kb_item():
                     if callable(getattr(client, 'rollback_deferred_transaction', None)):
                         client.rollback_deferred_transaction()
                         client.begin_kb_revision_transaction()
+                        receipt = _kb_operation_receipt(client, operation_id)
+                        if receipt is not None:
+                            return receipt
             else:
                 return jsonify({
                     'success': False,
@@ -9000,6 +9136,8 @@ def update_kb_item():
         if has_requested_tags and _normalize_mod_diff_value(before_tags) != _normalize_mod_diff_value(requested_tags):
             _kb_batch_replace_tags(client, {saved_id: requested_tags})
         _write_kb_revision_logs(client, modification_record)
+        _kb_operation_receipt(client, operation_id, dict(question_wiki_id=saved_id, content_version=committed_version,
+                                                        mod_log_ok=True, tags_saved=has_requested_tags))
         client.commit_deferred_transaction()
 
         quality_task_updated = False
@@ -9100,6 +9238,13 @@ def batch_update_kb_items():
     if len(ids) > 500:
         return jsonify({'success': False, 'message': '单次最多批量编辑 500 条数据'}), 400
 
+    expected_versions = payload.get('expected_versions')
+    if app.config.get('MULTI_ACCOUNT_ENABLED', False) and (
+        not isinstance(expected_versions, dict)
+        or any(type(expected_versions.get(wiki_id)) is not int for wiki_id in ids)
+    ):
+        return jsonify({'success': False, 'message': '批量编辑必须提供每条知识的基准版本'}), 400
+
     expected_count = payload.get('expected_count')
     if expected_count is not None:
         try:
@@ -9122,6 +9267,9 @@ def batch_update_kb_items():
         if (error := _kb_revision_client_error(client)) is not None:
             return error
         client.begin_kb_revision_transaction()
+        receipt = _kb_operation_receipt(client, operation_id)
+        if receipt is not None:
+            return receipt
         existing_logs = client.select_all(
             'knowledge_base_modifications',
             filters={
@@ -9137,6 +9285,8 @@ def batch_update_kb_items():
             for row in existing_logs if isinstance(row, dict) and row.get('question_wiki_id')
         ))
         if completed_ids:
+            if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                return jsonify(success=False, message='旧批次编号无法验证，请核对后重试'), 409
             client.commit_deferred_transaction()
             return jsonify({'success': True, 'idempotent': True, 'operation_id': operation_id,
                             'count': len(completed_ids), 'applied_ids': completed_ids,
@@ -9161,6 +9311,14 @@ def batch_update_kb_items():
                 'message': '部分选中记录已不存在，请刷新后重试',
                 'missing_ids': missing_ids
             }), 404
+
+        if app.config.get('MULTI_ACCOUNT_ENABLED', False):
+            changed_ids = [wiki_id for wiki_id in ids
+                           if rows_by_id[wiki_id].get('content_version') != expected_versions[wiki_id]
+                           or rows_by_id[wiki_id].get('review_status') == 'deleting']
+            if changed_ids:
+                return jsonify({'success': False, 'conflict': True, 'changed_ids': changed_ids,
+                                'message': '知识版本已变化，批量编辑未保存。'}), 409
 
         tags_by_id = _kb_batch_fetch_tags_by_id(client, ids)
         operation_time = _now_iso_with_tz()
@@ -9217,6 +9375,8 @@ def batch_update_kb_items():
                 pending_updates.append((wiki_id, update_data))
             if tags_changed:
                 pending_tag_updates[wiki_id] = after_row['kb_tags']
+                if not content_changed_fields and app.config.get('MULTI_ACCOUNT_ENABLED'):
+                    pending_updates.append((wiki_id, {'content_version': expected_versions[wiki_id] + 1}))
 
             if content_changed_fields:
                 before_obj.pop('kb_tags', None)
@@ -9258,8 +9418,10 @@ def batch_update_kb_items():
         _kb_batch_replace_tags(client, pending_tag_updates)
         if modification_records:
             _write_kb_revision_logs(client, modification_records)
-        client.commit_deferred_transaction()
         applied_ids = [wiki_id for wiki_id in ids if wiki_id not in skipped_ids]
+        _kb_operation_receipt(client, operation_id, dict(applied_ids=applied_ids, skipped_ids=skipped_ids,
+                                                        count=len(applied_ids), mod_log_ok=True))
+        client.commit_deferred_transaction()
 
         return jsonify({
             'success': True,
@@ -9293,6 +9455,8 @@ def delete_kb_item():
             return jsonify({'success': False, 'message': '请选择有效的知识记录'}), 400
         ids = list(dict.fromkeys(value.strip() for value in raw_ids))
         expected_versions = data.get('expected_versions')
+        if app.config.get('MULTI_ACCOUNT_ENABLED', False) and expected_versions is None:
+            return jsonify({'success': False, 'message': '删除必须提供每条知识的基准版本'}), 400
         if 'expected_versions' in data and (
             not isinstance(expected_versions, dict)
             or any(type(expected_versions.get(wiki_id)) is not int for wiki_id in ids)
@@ -9307,6 +9471,9 @@ def delete_kb_item():
         if (error := _kb_revision_client_error(client)) is not None:
             return error
         client.begin_kb_revision_transaction()
+        receipt = _kb_operation_receipt(client, operation_id)
+        if receipt is not None:
+            return receipt
         items = []
         for start in range(0, len(ids), 500):
             items.extend(client.select_all('knowledge_base_v1', filters={
@@ -9319,7 +9486,7 @@ def delete_kb_item():
                             'message': '部分知识记录不存在，未执行删除。', 'missing_ids': missing_ids}), 404
         if expected_versions is not None:
             changed_ids = [item['question_wiki_id'] for item in items
-                           if int(item.get('content_version') or 1) != expected_versions[item['question_wiki_id']]]
+                           if item.get('content_version') != expected_versions[item['question_wiki_id']]]
             if changed_ids:
                 return jsonify({'success': False, 'conflict': True, 'changed_ids': changed_ids,
                                 'message': '知识版本已变化，未执行删除。请重新对比后再提交。'}), 409
@@ -9348,6 +9515,8 @@ def delete_kb_item():
                 'delete', wiki_id, before, None, _compute_mod_changed_fields(before, None), base_row=item,
             )
             record['operation_id'] = operation_id
+            if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                record.update(base_version=expected_versions[wiki_id], committed_version=expected_versions[wiki_id] + 1)
             records.append(record)
         for start in range(0, len(records), 500):
             batch = records[start:start + 500]
@@ -9358,7 +9527,8 @@ def delete_kb_item():
                 except (TypeError, ValueError):
                     expected_version = 1
                 response = _require_kb_write_response(client.update('knowledge_base_v1', {
-                    'review_status': 'deleting'
+                    'review_status': 'deleting',
+                    **({'content_version': expected_version + 1} if app.config.get('MULTI_ACCOUNT_ENABLED') else {}),
                 }, {
                     'question_wiki_id': f"eq.{record['kb_id']}",
                     'kb_scope': 'eq.formal',
@@ -9374,8 +9544,9 @@ def delete_kb_item():
                 return jsonify({'success': False, 'code': 'delete_modification_write_failed',
                                 'message': '删除记录未能写入修改记录，本次删除未提交。'}), 500
 
+        _kb_operation_receipt(client, operation_id, dict(count=len(ids), newly_marked_count=len(records)))
         client.commit_deferred_transaction()
-        return jsonify({'success': True, 'count': len(ids), 'newly_marked_count': len(records)})
+        return jsonify({'success': True, 'operation_id': operation_id, 'count': len(ids), 'newly_marked_count': len(records)})
     except Exception as exc:
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(exc)}), 500
@@ -16542,12 +16713,13 @@ class LocalPostgreSQLClient:
         except Exception as e:
             print(f"❌ RPC 调用失败: {e}")
             error_text = str(e)
+            state = getattr(e, 'pgcode', None)
             class MockResponse:
-                status_code = 500
+                status_code = 409 if state else 500
                 text = error_text
-                def json(self): return {"error": error_text}
+                def json(self): return {"error": error_text, "code": state}
             return MockResponse()
-    
+
     def _local_storage_path(self, bucket, object_path):
         bucket = str(bucket or '').strip()
         if not re.match(r'^[A-Za-z0-9_.-]+$', bucket):
@@ -17380,6 +17552,9 @@ def _maybe_backfill_matrix_and_logs_from_local_pg(force=False):
         return {'enabled': True, 'attempted': True, 'ok': False, 'mode': 'local_pg_compat', 'message': str(e)}
 
 def _maybe_pull_matrix_and_logs_from_supabase(force=False):
+    # A read must never rebuild another editor's unsubmitted working copy.
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        return {'enabled': False, 'attempted': False, 'ok': True}
     if not is_supabase_matrix_enabled():
         return _maybe_backfill_matrix_and_logs_from_local_pg(force=force)
 
@@ -19644,6 +19819,8 @@ def kb_check_duplicates():
 @app.route('/api/kb/item', methods=['GET', 'POST'])
 @login_required
 def kb_item_upsert():
+    if request.method == 'POST' and app.config.get('MULTI_ACCOUNT_ENABLED', False):
+        return jsonify({'success': False, 'message': '该旧写入接口不支持多人版本保护，请使用知识编辑接口'}), 409
     client = get_supabase_client()
     if not client:
         return jsonify({'success': False, 'message': '本地主库未配置'}), 400
@@ -19657,7 +19834,7 @@ def kb_item_upsert():
         if not wiki_id:
             return jsonify({'success': False, 'message': 'id is required'}), 400
         try:
-            cols = 'question_wiki_id,question_type,question,answer,answer_type,if_bm25,similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,link_type,link_url,update_time,product_category_name,product_name'
+            cols = 'question_wiki_id,question_type,question,answer,answer_type,if_bm25,similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,link_type,link_url,update_time,product_category_name,product_name,content_version,review_status'
             resp = client.select(table, page=1, page_size=1, filters={'question_wiki_id': f"eq.{wiki_id}"}, columns=cols)
             if resp.status_code not in (200, 206):
                 return jsonify({'success': False, 'message': resp.text}), 500
@@ -24333,7 +24510,8 @@ def get_matrix_data():
                 data_map[r.question_wiki_id]['products'][r.product_name] = {
                     'is_configured': r.is_configured,
                     'manual_edit': r.manual_edit,
-                    'edit_source': getattr(r, 'edit_source', '') or ''
+                    'edit_source': getattr(r, 'edit_source', '') or '',
+                    'matrix_version': int(getattr(r, 'matrix_version', 1) or 1),
                 }
             
         result = list(data_map.values())
@@ -24949,17 +25127,33 @@ def export_matrix_data():
 @app.route('/api/matrix/update', methods=['POST'])
 @login_required
 def update_matrix_cell():
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message='请求必须是 JSON 对象'), 400
     wiki_id = data.get('question_wiki_id')
     product_name = data.get('product_name')
     is_configured = data.get('is_configured')
+    expected_version = data.get('expected_version')
     
-    if not wiki_id or not product_name:
-        return jsonify({'success': False, 'message': 'Missing keys'}), 400
+    if (not isinstance(wiki_id, str) or not wiki_id.strip() or not isinstance(product_name, str)
+            or not product_name.strip() or not isinstance(is_configured, bool)):
+        return jsonify({'success': False, 'message': 'Invalid matrix cell parameters'}), 400
+    if 'expected_version' in data and (type(expected_version) is not int or expected_version < 0):
+        return jsonify(success=False, message='expected_version 必须为非负整数'), 400
+    if app.config.get('MULTI_ACCOUNT_ENABLED', False) and (
+            not isinstance(expected_version, int) or isinstance(expected_version, bool) or expected_version < 0):
+        return jsonify({'success': False, 'code': 'matrix_version_required',
+                        'message': '缺少可信矩阵版本，请重新加载后重试'}), 400
         
     try:
         _maybe_pull_matrix_and_logs_from_supabase(force=False)
         item = ProductMatrix.query.filter_by(question_wiki_id=wiki_id, product_name=product_name).first()
+        current_version = int(item.matrix_version or 1) if item else 0
+        if expected_version is not None and expected_version != current_version:
+            return jsonify({'success': False, 'code': 'matrix_version_conflict',
+                            'message': '该矩阵单元格已被其他人修改，请刷新后核对最新状态',
+                            'question_wiki_id': str(wiki_id), 'product_name': str(product_name),
+                            'expected_version': expected_version, 'current_version': current_version}), 409
         old_val = False
         
         if not item:
@@ -24988,8 +25182,14 @@ def update_matrix_cell():
         item.last_synced_at = datetime.utcnow()
         db.session.commit()
 
-        out = {'success': True}
+        out = {'success': True, 'matrix_version': int(item.matrix_version or 1)}
         return jsonify(out)
+    except (StaleDataError, IntegrityError):
+        db.session.rollback()
+        current = ProductMatrix.query.filter_by(question_wiki_id=wiki_id, product_name=product_name).first()
+        return jsonify({'success': False, 'code': 'matrix_version_conflict',
+                        'message': '该矩阵单元格刚被其他人修改，请刷新后核对最新状态',
+                        'current_version': int(current.matrix_version or 1) if current else 0}), 409
     except Exception as e:
         db.session.rollback()
         return jsonify({'success': False, 'message': str(e)}), 500
@@ -24997,13 +25197,25 @@ def update_matrix_cell():
 @app.route('/api/matrix/batch_update', methods=['POST'])
 @login_required
 def batch_update_matrix():
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message='请求必须是 JSON 对象'), 400
     wiki_ids = data.get('question_wiki_ids', [])
     product_name = data.get('product_name')
     is_configured = data.get('is_configured')
+    expected_versions = data.get('expected_versions')
     
-    if not wiki_ids or not product_name:
-        return jsonify({'success': False, 'message': 'Missing parameters'}), 400
+    if (not isinstance(wiki_ids, list) or not wiki_ids
+            or any(not isinstance(value, str) or not value.strip() for value in wiki_ids)
+            or not isinstance(product_name, str) or not product_name.strip()
+            or not isinstance(is_configured, bool)):
+        return jsonify({'success': False, 'message': 'Invalid matrix batch parameters'}), 400
+    if 'expected_versions' in data and not isinstance(expected_versions, dict):
+        return jsonify(success=False, message='expected_versions 必须是对象'), 400
+    wiki_ids = list(dict.fromkeys(value.strip() for value in wiki_ids))
+    if app.config.get('MULTI_ACCOUNT_ENABLED', False) and not isinstance(expected_versions, dict):
+        return jsonify({'success': False, 'code': 'matrix_versions_required',
+                        'message': '缺少批量矩阵版本，请重新加载后选择'}), 400
         
     try:
         _maybe_pull_matrix_and_logs_from_supabase(force=False)
@@ -25013,6 +25225,22 @@ def batch_update_matrix():
             ProductMatrix.product_name == product_name
         )
         existing_items = existing_query.all()
+        current_by_id = {str(item.question_wiki_id): item for item in existing_items}
+        if isinstance(expected_versions, dict):
+            conflicts = []
+            for wiki_id in wiki_ids:
+                expected = expected_versions.get(wiki_id)
+                current = current_by_id.get(wiki_id)
+                current_version = int(current.matrix_version or 1) if current else 0
+                if (not isinstance(expected, int) or isinstance(expected, bool) or expected < 0
+                        or expected != current_version):
+                    conflicts.append({'question_wiki_id': wiki_id, 'expected_version': expected,
+                                      'current_version': current_version})
+            if conflicts:
+                db.session.rollback()
+                return jsonify({'success': False, 'code': 'matrix_version_conflict',
+                                'message': '批量操作中有记录已被其他人修改，整批未保存',
+                                'conflicts': conflicts}), 409
         existing_ids = set()
         before_map = {}
         
@@ -25039,6 +25267,11 @@ def batch_update_matrix():
                 if t.question_wiki_id not in template_map:
                     template_map[t.question_wiki_id] = t
             
+            missing_templates = sorted(missing_ids - set(template_map))
+            if missing_templates:
+                db.session.rollback()
+                return jsonify(success=False, code='matrix_source_missing',
+                               message='部分知识已不存在，整批未保存', missing_ids=missing_templates), 409
             new_items = []
             for wid in missing_ids:
                 tmpl = template_map.get(wid)
@@ -25061,8 +25294,14 @@ def batch_update_matrix():
                 
         db.session.commit()
 
-        out = {'success': True, 'updated': len(wiki_ids)}
+        out = {'success': True, 'updated': len(wiki_ids), 'matrix_versions': {
+            str(row.question_wiki_id): int(row.matrix_version) for row in ProductMatrix.query.filter(
+                ProductMatrix.question_wiki_id.in_(wiki_ids), ProductMatrix.product_name == product_name).all()}}
         return jsonify(out)
+    except (StaleDataError, IntegrityError):
+        db.session.rollback()
+        return jsonify({'success': False, 'code': 'matrix_version_conflict',
+                        'message': '批量操作发生并发修改，整批未保存，请刷新后核对'}), 409
         
     except Exception as e:
         db.session.rollback()
@@ -25158,9 +25397,11 @@ def get_matrix_mismatch_changes():
                 'product_name': pn,
                 'old_is_configured': bool(source_cfg),
                 'new_is_configured': bool(current_cfg),
-                'edit_source': es
+                'expected_version': r.matrix_version, 'edit_source': es
             })
 
+        if app.config.get('MULTI_ACCOUNT_ENABLED'):
+            _attach_matrix_baselines(changes)
         affected_wiki_ids_count = len(set([str(c.get('question_wiki_id') or '').strip() for c in changes if str(c.get('question_wiki_id') or '').strip()]))
         return jsonify({
             'success': True,
@@ -25172,6 +25413,65 @@ def get_matrix_mismatch_changes():
     except Exception as e:
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(e)}), 500
+
+def _attach_matrix_baselines(changes):
+    if not changes:
+        return
+    ids = sorted({item['question_wiki_id'] for item in changes})
+    client = get_supabase_client()
+    try:
+        rows = client.select_all('knowledge_base_v1', columns='question_wiki_id,content_version,product_name',
+                                 filters={'question_wiki_id': _postgrest_in_str(ids), 'kb_scope': 'eq.formal'},
+                                 order_by='question_wiki_id', use_formal=False)
+    finally:
+        if hasattr(client, 'close'):
+            client.close()
+    baseline = {row['question_wiki_id']: row for row in rows}
+    cells = {(row.question_wiki_id, row.product_name): row.matrix_version for row in
+             ProductMatrix.query.filter(ProductMatrix.question_wiki_id.in_(ids)).all()}
+    for item in changes:
+        key = item['question_wiki_id'], item['product_name']
+        kb = baseline.get(key[0], {})
+        item.setdefault('expected_version', cells.get(key, 0))
+        item['kb_version'] = kb.get('content_version')
+
+
+def _matrix_submission_guard(changes, source_code):
+    import account_policy
+    ready = _ready_clone_review_changes()
+    for change in changes:
+        wid, product = change['question_wiki_id'], change['product_name']
+        row = ProductMatrix.query.filter_by(question_wiki_id=wid, product_name=product).first()
+        batch = ready.get((wid, product, change['old_is_configured'], change['new_is_configured']))
+        if batch and (batch.created_by != current_user.username or source_code != 'new_product_entry'
+                      or not account_policy.permits(g.account_profile, 'new_product_entry.review')):
+            return jsonify(success=False, message='请由复核批次创建人在新品录入中提交'), 403
+        if source_code == 'new_product_entry' and not batch:
+            return jsonify(success=False, message='未找到可提交的复核批次'), 409
+        if batch:
+            items = MatrixCloneReviewItem.query.filter_by(batch_id=batch.batch_id).all()
+            client = get_supabase_client()
+            source_ids = sorted({item.question_wiki_id for item in items})
+            try:
+                source_rows = client.select_all('knowledge_base_v1', columns='question_wiki_id,question,answer,review_status',
+                    filters={'question_wiki_id': _postgrest_in_str(source_ids)}, order_by='question_wiki_id', use_formal=False)
+            finally:
+                if hasattr(client, 'close'):
+                    client.close()
+            source_rows = {item['question_wiki_id']:item for item in source_rows}
+            if any(item.question_wiki_id not in source_rows
+                   or source_rows[item.question_wiki_id].get('review_status') == 'deleting'
+                   or _clone_review_revision(source_rows[item.question_wiki_id].get('question'),
+                          source_rows[item.question_wiki_id].get('answer')) != item.knowledge_revision
+                   for item in items if item.detection_status != 'source_removed'):
+                return jsonify(success=False, code='knowledge_revision_stale', message='正式源知识已变化，请重新校验'), 409
+        expected_state = change['old_is_configured'] if batch else change['new_is_configured']
+        if ((row.matrix_version if row else 0) != change['expected_version']
+                or bool(row and row.is_configured) != expected_state
+                or (not batch and (not row or row.edit_source not in ('cell', 'bulk')))):
+            return jsonify(success=False, code='matrix_version_conflict', question_wiki_id=wid,
+                           product_name=product, message='矩阵已变化，请刷新后重新确认'), 409
+
 
 def _sync_submit_matrix_columns(client, changes):
     """Register locally validated model columns before the authoritative RPC."""
@@ -25224,6 +25524,8 @@ def _submit_unified_matrix_rpc(client, operation_id, actor, source_code, change)
                 body = response.json()
                 if isinstance(body, list) and body:
                     body = body[0]
+                if isinstance(body, dict) and 'submit_matrix_changes_unified' in body:
+                    body = body['submit_matrix_changes_unified']
             except Exception:
                 body = {}
 
@@ -25250,7 +25552,10 @@ def _submit_unified_matrix_rpc(client, operation_id, actor, source_code, change)
 @app.route('/api/matrix/submit_changes', methods=['POST'])
 @login_required
 def submit_matrix_changes():
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message='请求格式无效'), 400
+    multi = app.config.get('MULTI_ACCOUNT_ENABLED')
     operation_id = str(data.get('operation_id') or '').strip() or str(uuid.uuid4())
     source_code = _normalize_source_code(data.get('source_code') or 'product_matrix', default='product_matrix')
     attempt = data.get('attempt')
@@ -25267,6 +25572,17 @@ def submit_matrix_changes():
     
     if errors:
         return jsonify({'success': False, 'message': 'Validation failed', 'errors': errors}), 400
+
+    if multi:
+        if (not data.get('operation_id') or not re.fullmatch(r'[A-Za-z0-9._:-]{1,80}', operation_id)
+                or source_code not in ('product_matrix', 'new_product_entry')):
+            return jsonify(success=False, message='请提供有效提交编号和来源'), 400
+        for raw, item in zip(changes, normalized):
+            for field, minimum in [('expected_version', 0), ('kb_version', 1)]:
+                if type(raw.get(field)) is not int or raw[field] < minimum:
+                    return jsonify(success=False, code='matrix_version_required', message='请重新预览矩阵和知识版本'), 400
+                item[field] = raw[field]
+            item['source_code'] = source_code
 
     # Pending-release target models must not enter the formal modification log.
     # Keep the matrix/button write intact, but route their audit records through
@@ -25360,13 +25676,32 @@ def submit_matrix_changes():
                              'phase': 'submitted', 'success': True, 'message': '已提交，本次为重复请求'}
                             for change in normalized]})
 
+    if multi:
+        if existing_op and not previous_request:
+            return jsonify(success=False, message='无法验证历史提交编号'), 409
+        completed = [c for c in normalized if (c['question_wiki_id'], c['product_name']) in existing_keys]
+        normalized = [c for c in normalized if c not in completed]
+        formal_changes = [c for c in formal_changes if c not in completed]
+        pending_changes = [c for c in pending_changes if c not in completed]
+        error = _matrix_submission_guard(normalized, source_code)
+        if error is not None:
+            return error
+        if not existing_op:
+            existing_op = MatrixSubmitOperation(operation_id=operation_id, created_by=current_user.username,
+                status='pending', attempts=0, error_message=json.dumps({'submitted_changes': submitted_changes}))
+            db.session.add(existing_op)
+            db.session.commit()
+
     # Run local release guards before the authoritative PostgreSQL transaction.
     # Otherwise a blocked or stale clone batch could be committed remotely and
     # only then receive a 409 response from this process.
     unified_remote = None
     remote_client = None
     matrix_item_results = []
-    if is_supabase_matrix_enabled() and formal_changes:
+    if multi:
+        matrix_item_results.extend(item for item in previous_details.get('item_results', [])
+            if (item['question_wiki_id'], item['product_name']) in existing_keys and item['success'])
+    if (multi or is_supabase_matrix_enabled()) and formal_changes:
         remote_client = get_supabase_client()
         if not remote_client:
             return jsonify({'success': False, 'message': '主库不可用，正式矩阵提交失败',
@@ -25386,6 +25721,7 @@ def submit_matrix_changes():
                 }), 409
             successful_formal_changes = []
             unknown_formal_changes = []
+            increments = Counter(item['question_wiki_id'] for item in matrix_item_results if item['phase'] == 'formal_write')
             for change_index, change in enumerate(formal_changes):
                 item_key = '|'.join((
                     str(change.get('question_wiki_id') or '').strip(),
@@ -25394,8 +25730,12 @@ def submit_matrix_changes():
                     str(bool(change.get('new_is_configured'))),
                 ))
                 item_operation_id = f"{operation_id[:72]}-{hashlib.sha256(item_key.encode('utf-8')).hexdigest()[:24]}"
+                rpc_change = dict(change)
+                if multi:
+                    item_operation_id = 'mc-' + hashlib.sha256(json.dumps([operation_id, change], sort_keys=True).encode()).hexdigest()
+                    rpc_change['kb_version'] += increments[change['question_wiki_id']]
                 rpc_result = _submit_unified_matrix_rpc(
-                    remote_client, item_operation_id, current_user.username, source_code, change
+                    remote_client, item_operation_id, current_user.username, source_code, rpc_change
                 )
                 matrix_item_results.append({
                     'question_wiki_id': str(change.get('question_wiki_id') or '').strip(),
@@ -25408,6 +25748,7 @@ def submit_matrix_changes():
                 })
                 if rpc_result['success']:
                     successful_formal_changes.append(change)
+                    increments[change['question_wiki_id']] += 1
                 elif rpc_result['outcome_unknown']:
                     unknown_formal_changes.append(change)
                     break
@@ -25561,13 +25902,15 @@ def submit_matrix_changes():
                                    bool(change['old_is_configured']), bool(change['new_is_configured'])],
                                   ensure_ascii=False)
             item_operation_id = f"{operation_id[:64]}-pending-{hashlib.sha256(item_key.encode('utf-8')).hexdigest()[:24]}"
+            if multi:
+                item_operation_id = 'mp-' + hashlib.sha256(json.dumps([operation_id, change], sort_keys=True).encode()).hexdigest()
             try:
                 pending_result = _NEW_PRODUCT_RELEASE_SERVICE.record_matrix_changes(
                     [change], actor=current_user.username,
                     source_module='新品录入' if source_code == 'new_product_entry' else '机型矩阵管理',
                     operation_id=item_operation_id, pending_model_ids=[change['product_name']],
                 )
-                if not pending_result.get('ok'):
+                if not pending_result.get('ok') or (multi and not pending_result.get('records')):
                     raise RuntimeError(pending_result.get('message') or '待上线修改记录写入失败')
                 successful_pending_changes.append(change)
                 item_success, item_message = True, '已写入待上线记录'
@@ -25632,7 +25975,7 @@ def submit_matrix_changes():
             'button': {'enabled': bool(is_supabase_button_sync_enabled()), 'attempted': False},
             'modifications': {'attempted': False}
         }
-        if is_supabase_button_sync_enabled() and not unified_remote:
+        if not multi and is_supabase_button_sync_enabled() and not unified_remote:
             client = get_supabase_client()
             if client:
                 payload = []
@@ -25667,7 +26010,7 @@ def submit_matrix_changes():
         _mark_ready_clone_review_batches_submitted()
         db.session.commit()
 
-        if is_supabase_matrix_enabled() and (not unified_remote or pending_changes):
+        if not multi and is_supabase_matrix_enabled() and (not unified_remote or pending_changes):
             try:
                 client = get_supabase_client()
                 if client:
@@ -25743,6 +26086,8 @@ def submit_matrix_changes():
         
         warnings = []
         try:
+            if multi and not unified_remote:
+                raise StopIteration
             if unified_remote:
                 supabase_info['button']['attempted'] = True
                 supabase_info['button']['ok'] = True
@@ -26352,6 +26697,9 @@ def _clone_review_risk_summary(items):
 
 
 def _clone_review_item_payload(row):
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        from types import SimpleNamespace
+        row = SimpleNamespace(**{col.name: getattr(row, col.name) for col in row.__table__.columns})
     _normalize_clone_review_default_item(row)
     ai_impact_review = _clone_review_json(row.ai_impact_review_json, {})
     return {
@@ -26549,6 +26897,8 @@ def _apply_ready_clone_review_change(change, batch):
 def _mark_ready_clone_review_batches_submitted():
     submitted_count = 0
     for batch in MatrixCloneReviewBatch.query.filter_by(status='ready_to_submit').all():
+        if app.config.get('MULTI_ACCOUNT_ENABLED') and batch.created_by != current_user.username:
+            continue
         expected = _clone_review_expected_submit_changes(batch)
         expected_tuples = {
             (
@@ -26571,6 +26921,7 @@ def _mark_ready_clone_review_batches_submitted():
             for row in Button.query.filter(
                 Button.question_wiki_id.in_({value[0] for value in expected_tuples}),
                 Button.product_name.in_({value[1] for value in expected_tuples}),
+                Button.submitted_by == batch.created_by if app.config.get('MULTI_ACCOUNT_ENABLED') else True,
                 Button.submitted_at >= (batch.completed_at or batch.created_at),
             ).all()
         }
@@ -26598,13 +26949,61 @@ def _clone_review_batch_can_delete(batch, username):
     return bool(
         batch
         and batch.created_by == username
-        and batch.status not in {'created', 'generating', 'applying'}
+        and (app.config.get('MULTI_ACCOUNT_ENABLED') or batch.status not in {'created', 'generating', 'applying'})
         and not _matrix_clone_scan_is_active(batch)
     )
 
 
+def _clone_batch_revision(batch):
+    # Snapshot the persisted fields, including item decisions and scan results.
+    digest = hashlib.sha256()
+    for model in (MatrixCloneReviewBatch, MatrixCloneReviewItem, MatrixCloneDifferenceRule):
+        table = model.__table__
+        rows = db.session.execute(table.select().where(table.c.batch_id == batch.batch_id)
+                                  .order_by(*table.primary_key.columns))
+        for row in rows:
+            digest.update(json.dumps(list(row), default=str).encode())
+    return digest.hexdigest()
+
+
+def _check_clone_task_actor(batch, action='new_product_entry.edit'):
+    if not app.config.get('MULTI_ACCOUNT_ENABLED'):
+        return
+    import account_store
+    import account_policy
+    user = User.query.filter_by(username=batch.created_by).first()
+    profile = account_store.profile(_DB_PATH, user.id) if user else None
+    if not profile or not profile['active'] or not account_policy.permits(profile, action):
+        raise PermissionError('账号已停用或复核任务权限已撤销，任务停止')
+
+
+def _guard_clone_request():
+    if not app.config.get('MULTI_ACCOUNT_ENABLED') or not request.url_rule or request.method == 'OPTIONS':
+        return None
+    route = request.url_rule.rule
+    if not route.startswith(('/api/matrix/clone-review/', '/api/matrix/clone_config/progress/')):
+        return None
+    params = request.view_args
+    if 'operation_id' in params:
+        batch = MatrixCloneReviewBatch.query.filter_by(operation_id=params['operation_id']).first()
+    elif 'item_id' in params:
+        item = db.session.get(MatrixCloneReviewItem, params['item_id'])
+        batch = db.session.get(MatrixCloneReviewBatch, item.batch_id) if item else None
+    else:
+        batch = db.session.get(MatrixCloneReviewBatch, params['batch_id'])
+    if not batch or batch.created_by != current_user.username:
+        return jsonify(success=False, message='未找到可访问的复核批次'), 404
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        if (_matrix_clone_scan_is_active(batch)
+                or (batch.status in {'created', 'generating', 'applying'} and request.method != 'DELETE')):
+            return jsonify(success=False, message='批次处理中，请等待完成后刷新'), 409
+        if request.headers.get('If-Match') != _clone_batch_revision(batch):
+            return jsonify(success=False, code='review_conflict', message='复核内容已变化，请刷新后核对'), 409
+
+
 def _clone_review_batch_payload(batch, include_items=True):
-    _normalize_clone_review_batch_status(batch)
+    if not app.config.get('MULTI_ACCOUNT_ENABLED'):
+        _normalize_clone_review_batch_status(batch)
     rules = MatrixCloneDifferenceRule.query.filter_by(batch_id=batch.batch_id).order_by(
         MatrixCloneDifferenceRule.created_at.asc()
     ).all()
@@ -26646,6 +27045,10 @@ def _clone_review_batch_payload(batch, include_items=True):
         'progress': _matrix_clone_review_progress_payload(batch, items=items if include_items else None),
         'scan_active': _matrix_clone_scan_is_active(batch),
     }
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        payload['revision'] = _clone_batch_revision(batch)
+    if app.config.get('MULTI_ACCOUNT_ENABLED') and include_items and batch.status == 'ready_to_submit':
+        _attach_matrix_baselines(payload['expected_submit_changes'])
     scope_snapshot = _clone_review_json(batch.scope_snapshot_json, {})
     if isinstance(scope_snapshot, dict):
         payload['exclude_tag_names'] = _normalize_matrix_clone_exclude_tag_names(
@@ -27998,6 +28401,8 @@ def _clone_review_reuse_candidates(item, rules, rows=None):
 
 
 def _scan_clone_review_batch(batch, commit_every=0, pending_only=False, item_ids=None):
+    action = 'new_product_entry.review' if getattr(g, 'account_profile', None) and request.path != '/api/matrix/clone_config' else 'new_product_entry.edit'
+    _check_clone_task_actor(batch, action)
     query = MatrixCloneReviewItem.query.filter_by(batch_id=batch.batch_id)
     if pending_only:
         query = query.filter_by(detection_status='pending_scan')
@@ -28047,6 +28452,7 @@ def _scan_clone_review_batch(batch, commit_every=0, pending_only=False, item_ids
                 'relation': 'uncertain',
                 'reason': 'AI 正在结合基础规则复核知识语义',
             }, ensure_ascii=False)
+        _check_clone_task_actor(batch, action)
         db.session.commit()
         snapshots = [_clone_review_ai_snapshot(queued_item) for queued_item in batch_items]
         rules = {item_id: ai_rules_by_item[item_id] for item_id in item_ids}
@@ -28063,6 +28469,7 @@ def _scan_clone_review_batch(batch, commit_every=0, pending_only=False, item_ids
                 impact_reviews, impact_review_error = future.result()
             except Exception as exc:
                 impact_reviews, impact_review_error = {}, f'AI 语义复核失败：{str(exc)[:300]}'
+            _check_clone_task_actor(batch, action)
             _apply_clone_review_ai_impact_results(item_ids, impact_reviews, impact_review_error)
         ai_futures[:] = remaining
 
@@ -28208,6 +28615,7 @@ def _scan_clone_review_batch(batch, commit_every=0, pending_only=False, item_ids
         )
         if commit_every:
             batch.item_count = len(items)
+            _check_clone_task_actor(batch, action)
             db.session.commit()
     while pending_ai_items:
         submit_ai_micro_batch(force=True)
@@ -28268,7 +28676,12 @@ def _run_incremental_clone_review_batch(batch_id, scope, auto_scan=True, actor='
         batch = db.session.get(MatrixCloneReviewBatch, str(batch_id))
         if not batch:
             return
+        if not _claim_matrix_clone_scan(batch.batch_id):
+            return
         try:
+            if app.config.get('MULTI_ACCOUNT_ENABLED') and actor != batch.created_by:
+                raise PermissionError('任务操作者不一致')
+            _check_clone_task_actor(batch)
             methods = _clone_review_json(batch.detection_methods_json, [])
             targets = _clone_review_json(batch.target_models_json, [])
             target_model = str((targets or [''])[0])
@@ -28301,6 +28714,7 @@ def _run_incremental_clone_review_batch(batch_id, scope, auto_scan=True, actor='
             if not MatrixColumn.query.filter_by(product_name=target_model).first():
                 current_max_order = db.session.query(func.max(MatrixColumn.sort_order)).scalar() or 0
                 db.session.add(MatrixColumn(product_name=target_model, sort_order=current_max_order + 1))
+            _check_clone_task_actor(batch)
             db.session.commit()
 
             total = len(pending_sources)
@@ -28324,6 +28738,7 @@ def _run_incremental_clone_review_batch(batch_id, scope, auto_scan=True, actor='
                 if index % chunk_size == 0 or index == total:
                     db.session.flush()
                     batch.item_count = MatrixCloneReviewItem.query.filter_by(batch_id=batch.batch_id).count()
+                    _check_clone_task_actor(batch)
                     db.session.commit()
                     _set_matrix_clone_progress(
                         batch.operation_id, phase='生成复核草稿', completed=index, total=total,
@@ -28338,10 +28753,12 @@ def _run_incremental_clone_review_batch(batch_id, scope, auto_scan=True, actor='
                     batch.operation_id, phase='同步参数', completed=0, total=batch.item_count,
                     detail='草稿已生成，正在从参数服务拉取最新快照',
                 )
+                _check_clone_task_actor(batch)
                 parameter_category = _clone_review_parameter_category(batch.source_value, target_model)
                 parameter_refresh = _refresh_clone_parameter_comparison(parameter_category, actor=actor)
                 scope_snapshot['parameter_refresh'] = parameter_refresh
                 batch.scope_snapshot_json = json.dumps(scope_snapshot, ensure_ascii=False)
+                _check_clone_task_actor(batch)
                 db.session.commit()
             manual_rules = []
             ai_parse_status = 'not_required'
@@ -28350,6 +28767,7 @@ def _run_incremental_clone_review_batch(batch_id, scope, auto_scan=True, actor='
                     batch.operation_id, phase='解析差异规则', completed=0, total=batch.item_count,
                     detail='草稿已生成，正在将新旧型号差异转为可复核规则',
                 )
+                _check_clone_task_actor(batch)
                 manual_rules, ai_parse_status, parse_warnings = _clone_review_ai_rules(
                     batch.manual_difference_text,
                     target_model,
@@ -28362,20 +28780,17 @@ def _run_incremental_clone_review_batch(batch_id, scope, auto_scan=True, actor='
             batch.difference_rules_json = json.dumps(merged_rules, ensure_ascii=False)
             batch.ai_parse_status = ai_parse_status
             _persist_clone_review_rules(batch, merged_rules)
+            _check_clone_task_actor(batch)
             db.session.commit()
             if auto_scan and batch.item_count:
                 batch.status = 'scanning'
+                _check_clone_task_actor(batch)
                 db.session.commit()
                 _set_matrix_clone_progress(
                     batch.operation_id, phase='检查差异', completed=0, total=batch.item_count,
                     detail='正在扫描已生成的复核草稿',
                 )
-                if not _claim_matrix_clone_scan(batch.batch_id):
-                    raise RuntimeError('复核批次扫描已在进行中')
-                try:
-                    _scan_clone_review_batch(batch, commit_every=chunk_size)
-                finally:
-                    _release_matrix_clone_scan(batch.batch_id)
+                _scan_clone_review_batch(batch, commit_every=chunk_size)
             elif batch.item_count == 0:
                 batch.status = 'ready_to_submit'
                 batch.completed_by = batch.created_by
@@ -28386,6 +28801,7 @@ def _run_incremental_clone_review_batch(batch_id, scope, auto_scan=True, actor='
                     batch.completed_at = None
             else:
                 batch.status = 'reviewing'
+            _check_clone_task_actor(batch)
             db.session.commit()
             _set_matrix_clone_progress(
                 batch.operation_id, status='succeeded', phase='生成完成',
@@ -28405,6 +28821,7 @@ def _run_incremental_clone_review_batch(batch_id, scope, auto_scan=True, actor='
                 )
             traceback.print_exc()
         finally:
+            _release_matrix_clone_scan(batch_id)
             db.session.remove()
 
 
@@ -28622,6 +29039,8 @@ def clone_matrix_config():
     scope = data.get('scope') if isinstance(data.get('scope'), dict) else {}
     review = data.get('review') if isinstance(data.get('review'), dict) else {}
     review_enabled = bool(review.get('enabled'))
+    if app.config.get('MULTI_ACCOUNT_ENABLED') and (not review_enabled or strategy != 'append'):
+        return jsonify(success=False, message='多人模式只允许先生成差异复核草稿，再提交矩阵'), 409
     operation_id = str(data.get('operation_id') or '').strip()
 
     if not isinstance(mode, str) or not mode.strip() or not isinstance(source, str) or not source.strip():
@@ -28672,7 +29091,7 @@ def clone_matrix_config():
     # The clone resolver reads product_matrix, so reconcile its configured
     # relationships with V1 before deciding which target items are pending.
     try:
-        matrix_reconcile = _reconcile_matrix_before_clone()
+        matrix_reconcile = {} if app.config.get('MULTI_ACCOUNT_ENABLED') else _reconcile_matrix_before_clone()
         if not matrix_reconcile.get('ok', True):
             return jsonify({
                 'success': False,
@@ -29181,14 +29600,18 @@ def list_matrix_clone_review_batches():
     raw_statuses = str(request.args.get('status') or '').strip()
     statuses = [value.strip() for value in raw_statuses.split(',') if value.strip()]
     query = MatrixCloneReviewBatch.query
+    multi = app.config.get('MULTI_ACCOUNT_ENABLED')
+    if multi:
+        query = query.filter_by(created_by=current_user.username)
     if statuses:
         query = query.filter(MatrixCloneReviewBatch.status.in_(statuses))
     batches = query.order_by(MatrixCloneReviewBatch.created_at.desc()).limit(50).all()
     rows = []
     for batch in batches:
-        _normalize_clone_review_batch_status(batch)
+        if not multi:
+            _normalize_clone_review_batch_status(batch)
         rows.append({
-            'batch_id': batch.batch_id,
+            'batch_id': batch.batch_id, 'revision': _clone_batch_revision(batch) if multi else None,
             'source_value': batch.source_value,
             'target_models': _clone_review_json(batch.target_models_json, []),
             'status': batch.status,
@@ -29200,7 +29623,8 @@ def list_matrix_clone_review_batches():
             'submitted_at': _dt_to_iso(batch.submitted_at),
             'can_delete': _clone_review_batch_can_delete(batch, current_user.username),
         })
-    db.session.commit()
+    if not multi:
+        db.session.commit()
     return jsonify({'success': True, 'batches': rows})
 
 
@@ -30470,6 +30894,24 @@ def kb_sync_downstream():
             'steps': steps,
         }), 500
 
+
+import account_routes
+account_routes.install(app, _DB_PATH)
+app.before_request(_guard_clone_request)
+app.config['MULTI_ACCOUNT_ENABLED'] = _env_flag('KMATRIX_MULTI_ACCOUNT_ENABLED')
+
+if app.config['MULTI_ACCOUNT_ENABLED']:
+    app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
+                      SESSION_COOKIE_SECURE=(production_enabled() and not _env_flag('KMATRIX_ALLOW_LAN_HTTP')) or _env_flag('KMATRIX_COOKIE_SECURE'),
+                      PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
+
+if app.config['MULTI_ACCOUNT_ENABLED']:
+    import multi_account_readiness
+    multi_account_readiness.validate_sqlite(_DB_PATH)
+    _readiness_client = get_supabase_client()
+    if not isinstance(_readiness_client, LocalPostgreSQLClient):
+        raise RuntimeError('Multi-account launch requires the configured local PostgreSQL primary')
+    multi_account_readiness.validate_postgres(_readiness_client.config)
 
 if __name__ == '__main__':
     init_db()

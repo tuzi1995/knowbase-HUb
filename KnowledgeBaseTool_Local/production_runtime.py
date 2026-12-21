@@ -135,7 +135,8 @@ def validate_production_environment(code_dir):
         key = ''
     if len(key) < 32 or os.environ.get('KMATRIX_SECRET_KEY'):
         raise RuntimeError('KMATRIX_SECRET_KEY_FILE must contain the existing session key. Inline overrides are disabled')
-    if str(os.environ.get('KMATRIX_BACKEND_HOST')) != '127.0.0.1':
+    allowed_hosts = {'127.0.0.1', '0.0.0.0'} if env_flag('KMATRIX_ALLOW_LAN_HTTP') else {'127.0.0.1'}
+    if str(os.environ.get('KMATRIX_BACKEND_HOST')) not in allowed_hosts:
         raise RuntimeError('Production backend must bind to 127.0.0.1')
     static = Path(os.environ.get('KMATRIX_STATIC_DIR') or '').resolve()
     if static != (Path(code_dir) / 'link_viewer').resolve() or not static.is_dir():

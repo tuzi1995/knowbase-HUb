@@ -241,12 +241,13 @@ config_hash_before="$(sha256sum supabase_config_local.json ai_config.json scorin
 cp -f instance/data.db "$sqlite_backup"
 runtime_items=()
 for path in \
-  server.py scoring_logic.py llm_score_evaluator.py matrix_submit_validation.py \
+  production_runtime.py production_server.py server.py account_routes.py account_policy.py account_store.py matrix_versioning.py multi_account_readiness.py interprocess_lock.py \
+  scoring_logic.py llm_score_evaluator.py matrix_submit_validation.py \
   parameter_check.py knowledge_graph.py kb_v1_sync.py requirements.txt \
-  clone_difference_rules.py prompt_runtime.py runtime_safety.py production_runtime.py \
+  clone_difference_rules.py prompt_runtime.py runtime_safety.py \
   new_product_release.py product_categories.py business_config.py \
   comparison_matrix.py comparison_matrix_migration.py \
-  product_catalog.json model_mappings.json link_viewer prompt Scripts/migrate_parameter_check_postgres.py Scripts/primary_db_sync.py Scripts/retire_kb_v1_t1.py; do
+  product_catalog.json model_mappings.json link_viewer prompt Scripts/migrate_parameter_check_postgres.py Scripts/primary_db_sync.py Scripts/retire_kb_v1_t1.py Scripts/prepare_multi_account.py Scripts/migrate_multi_account.sql "🗄️ 数据库/SQL脚本/20260911_preserve_kb_products_on_matrix_submit.sql"; do
   [[ -e "$path" ]] && runtime_items+=("$path")
 done
 (( ${#runtime_items[@]} > 0 ))

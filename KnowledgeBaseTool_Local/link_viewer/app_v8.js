@@ -68,6 +68,10 @@ function throttle(func, wait = 300) {
 
 async function api(path, method = 'GET', body = null) {
   const opts = { method, headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin' };
+  if (multiAccountEnabled && method !== 'GET' && path.startsWith('/matrix/clone-review/')) {
+      const revision = body?.expected_revision || copyConfigState.reviewBatch?.revision;
+      opts.headers['If-Match'] = revision || '';
+  }
   if (body) opts.body = JSON.stringify(body);
 
   const url = API_BASE + path;
@@ -1319,7 +1323,7 @@ function initializeNewProductReleaseUI() {
   refreshNewProductReleaseCapabilities();
 }
 
-document.addEventListener('DOMContentLoaded', initializeNewProductReleaseUI);
+
 
 function escapeHtml(text) {
     if (text === null || text === undefined) return '';
@@ -1528,6 +1532,83 @@ let kbTotal = 0;
 let kbCurrentPage = 1;
 let kbPageSize = 50;
 let selectedKBRows = new Set();
+const selectedKBVersions = new Map();
+let multiAccountEnabled = false;
+let memberGrants = null;
+const accountTabs = { kbView: 'knowledge_base.view', matrixView: 'matrix.view',
+    newProductEntryView: 'new_product_entry.view', modificationsView: 'modification_records.view' };
+function accountCan(key) {
+    return !memberGrants || (memberGrants.has(key) && memberGrants.has(key.split('.')[0] + '.view'));
+}
+function initializeAccountControls(status) {
+    if (status.role === 'member') {
+        memberGrants = new Set(status.permissions.map(p => p.module + '.' + p.action));
+        const denied = {
+            'owner': '[onclick="showRevisionModal()"], #kbCompareSelectedBtn, [onclick="openMatrixSubmitLogsModal()"], #newProductReleaseRetryOutboxBtn, #newProductReleaseReconcileBtn, [onclick="openManual()"], .matrix-more-menu-wrap',
+            'knowledge_base.create': '[onclick="openKBEditModal()"]',
+            'knowledge_base.edit': '#kbBatchEditBtn, [data-kb-action="edit-id"], [onclick^="editCloneReviewCandidate"]',
+            'knowledge_base.delete': '#kbDeleteSelectedBtn',
+            'knowledge_base.export': '[onclick="openExportModal()"]',
+            'matrix.edit': '[onclick^="bulkSetMatrixConfig"]',
+            'matrix.review': '#matrixSubmitChangesBtn, #matrixSubmitAllChangesBtn, [onclick="submitNewProductEntryMatrixChanges()"]',
+            'matrix.export': '[onclick="exportMatrix()"], #cloneReviewExportButton',
+            'modification_records.manage': '#modArchiveBtn',
+            'modification_records.delete': '[onclick="deleteSelectedModifications()"]',
+            'modification_records.export': '[onclick="smartMergeExportModifications()"], [onclick="exportRawModifications()"]',
+            'new_product_entry.edit': '[onclick="openCopyConfigModal()"], #copyConfigSubmitButton, #cloneReviewDeleteButton, .new-product-entry-batch-delete',
+            'new_product_entry.review': '#cloneReviewExportButton, #cloneReviewResumeButton, #cloneReviewReparseButton, #cloneReviewApplyButton, #cloneReviewCompleteButton, [onclick^="saveCloneReviewDecision"], [onclick^="associateCloneReviewCandidate"], [onclick^="refreshCurrentCloneReviewItem"], [onclick^="verifyCloneReviewManualCandidate"], [onclick="submitNewProductEntryMatrixChanges()"]',
+            'new_product_entry.publish': '#newProductReleasePublishBtn, #newProductReleaseCancelBtn, #newProductReleaseReapplyBtn, #newProductReleasePublicKbConfirm'
+        };
+        const style = document.createElement('style');
+        style.textContent = Object.entries(denied).filter(([key]) => !accountCan(key))
+            .map(([,selector]) => selector + ' { display: none !important; }').join(' ');
+        if (!accountCan('matrix.edit')) style.textContent += '.matrix-config-cell { pointer-events:none; cursor:default; }';
+        document.head.appendChild(style);
+        const section = document.querySelector('#newProductEntryView .new-product-entry-section');
+        const release = document.getElementById('newProductReleaseView');
+        if (section && release && accountCan('new_product_entry.view')) section.appendChild(release);
+        if (accountCan('new_product_entry.create')) {
+            const button = document.createElement('button');
+            button.className = 'action-btn';
+            button.textContent = '新增待上线型号';
+            button.onclick = async () => {
+                const model_id = prompt('请输入新型号')?.trim();
+                const category = model_id && prompt('请输入所属品类')?.trim();
+                if (!category) return;
+                const result = await api('/models', 'POST', {model_id, category});
+                if (!result.ok) return showToast(result.message || '新增失败，请核对型号和权限', 'error');
+                await loadCopySources();
+                await refreshNewProductReleaseCapabilities();
+                showToast('已新增待上线型号', 'success');
+            };
+            section?.querySelector('.new-product-entry-hero-actions')?.prepend(button);
+        }
+    }
+    if (multiAccountEnabled) {
+        document.querySelectorAll('#copyReviewEnabled').forEach(input => { input.checked = true; input.disabled = true; });
+        document.querySelectorAll('[name="copyStrategy"][value="force_sync"]').forEach(input => { input.disabled = true; });
+    }
+    if (accountCan('new_product_entry.view')) initializeNewProductReleaseUI();
+}
+
+function rememberKBSelection(id) {
+    const key = String(id);
+    const row = currentKBData.find(item => String(item.question_wiki_id || item.id) === key);
+    const value = row?.content_version;
+    if (value !== null && value !== undefined && value !== '' && Number.isInteger(Number(value)) && Number(value) > 0) {
+        selectedKBVersions.set(key, Number(value));
+    } else {
+        selectedKBVersions.delete(key);
+    }
+}
+
+function selectedKBExpectedVersions(ids) {
+    if (!multiAccountEnabled) return undefined;
+    if (ids.some(id => !selectedKBVersions.has(String(id)))) {
+        throw new Error('选中记录缺少可信版本，请取消选择并重新加载后再选择');
+    }
+    return Object.fromEntries(ids.map(id => [String(id), selectedKBVersions.get(String(id))]));
+}
 let kbSelectedProductCategories = new Set();
 let kbSelectedTags = new Set();
 let kbAllTags = [];
@@ -1989,6 +2070,7 @@ async function openKbDeleteActionEmbedRequest() {
     const ids = kbActionEmbedRequest?.ids || [];
     clearKBActionFilters();
     selectedKBRows = new Set(ids);
+    selectedKBVersions.clear();
     kbShowSelectedOnly = true;
     setSelectedKBTable('knowledge_base_v1');
     clearKBCache();
@@ -2838,6 +2920,7 @@ function updateStickyColumns() {
 
 // Matrix View State
 let currentMatrixData = [];
+const selectedMatrixVersions = new Map();
 let matrixColumns = [];
 let matrixTotal = 0;
 let matrixCurrentPage = 1;
@@ -3310,6 +3393,7 @@ function normalizeWorkbenchViews() {
 }
 
 function switchTab(tabId) {
+    if (memberGrants && !accountCan(accountTabs[tabId])) return;
     normalizeWorkbenchViews();
     const viewsWrap = document.querySelector('.workbench-views');
     const activeView = document.getElementById(tabId);
@@ -14402,8 +14486,10 @@ function handleKBSort(field) {
 function toggleKBRow(id) {
     if (selectedKBRows.has(id)) {
         selectedKBRows.delete(id);
+        selectedKBVersions.delete(String(id));
     } else {
         selectedKBRows.add(id);
+        rememberKBSelection(id);
     }
     updateKBPreviewSelectedButton();
     if (kbShowSelectedOnly) {
@@ -14419,8 +14505,13 @@ function toggleKBSelectAll() {
 
     checkboxes.forEach(cb => {
         cb.checked = checked;
-        if (checked) selectedKBRows.add(cb.value);
-        else selectedKBRows.delete(cb.value);
+        if (checked) {
+            if (!selectedKBRows.has(cb.value)) rememberKBSelection(cb.value);
+            selectedKBRows.add(cb.value);
+        } else {
+            selectedKBRows.delete(cb.value);
+            selectedKBVersions.delete(String(cb.value));
+        }
     });
     updateKBPreviewSelectedButton();
     if (kbShowSelectedOnly) {
@@ -14431,6 +14522,7 @@ function toggleKBSelectAll() {
 
 function handleKBTableChange() {
     selectedKBRows.clear();
+    selectedKBVersions.clear();
     kbShowSelectedOnly = false;
     clearKBCache();
     updateKBPreviewSelectedButton();
@@ -17806,6 +17898,7 @@ function resetKBSearch() {
     });
     kbShowSelectedOnly = false;
     selectedKBRows.clear();
+    selectedKBVersions.clear();
     const selectAll = document.getElementById('kbSelectAll');
     if (selectAll) {
         selectAll.checked = false;
@@ -18437,6 +18530,7 @@ async function deleteSelectedKBItems() {
         const ids = Array.from(selectedKBRows);
         const res = await api('/kb/delete', 'POST', {
             ids,
+            expected_versions: selectedKBExpectedVersions(ids),
             change_source: getKbActionChangeSource('知识库管理')
         });
         if (res.success) {
@@ -18449,6 +18543,7 @@ async function deleteSelectedKBItems() {
                 changeSource: getKbActionChangeSource('知识库管理')
             });
             selectedKBRows.clear();
+            selectedKBVersions.clear();
             // 删除后强制清缓存并刷新，避免继续显示旧状态。
             clearKBCache();
             await loadKBTable(kbCurrentPage || 1);
@@ -18618,6 +18713,7 @@ async function submitKBBatchEdit() {
             table: 'knowledge_base_v1',
             ids,
             expected_count: ids.length,
+            expected_versions: selectedKBExpectedVersions(ids),
             operations,
             operation_id: window.crypto?.randomUUID ? window.crypto.randomUUID() : `kb-batch-${Date.now()}-${Math.random().toString(16).slice(2)}`,
             change_source: getKbActionChangeSource('知识库管理')
@@ -18815,6 +18911,7 @@ async function confirmActivityArchive() {
         if (!response || !response.success) throw new Error(response?.message || '活动暂存失败');
         closeActivityArchiveModal();
         selectedKBRows.clear();
+        selectedKBVersions.clear();
         clearKBCache();
         await loadKBTable(1);
         await loadActivityArchives();
@@ -19072,8 +19169,8 @@ let __kbEditReferenceTimer = null;
 let __kbEditReferenceRequestSeq = 0;
 let __kbEditReferenceExpanded = false;
 const KB_EDIT_REFERENCE_PREVIEW_COUNT = 2;
-const KB_EDIT_DRAFT_KEY_PREFIX = 'kb_edit_draft_v1:';
-const KB_EDIT_PENDING_SYNC_KEY = 'kb_edit_pending_sync_v1';
+let KB_EDIT_DRAFT_KEY_PREFIX = 'kb_edit_draft_v1:';
+let KB_EDIT_PENDING_SYNC_KEY = 'kb_edit_pending_sync_v1';
 const KB_EDIT_LINK_TYPE_OPTIONS = ['APP内页面', 'url'];
 let __kbProductPickerDraft = null;
 let __kbProductPickerEntries = [];
@@ -19836,6 +19933,7 @@ function __kbEditSaveDraftNow() {
     }
     const payload = {
         v: 1,
+        baseVersion: __kbEditBaseVersion,
         id: __kbEditDraftContextId || '__new__',
         isCreateMode: !!__kbEditIsCreateMode,
         status: 'saved',
@@ -19941,7 +20039,7 @@ function __kbEditBuildSubmitPayload() {
         const baseDigest = __kbEditInitialDigest || {};
         const currentDigest = __kbEditCollectDigest();
         const changedFields = Object.keys(currentDigest).filter((key) => String(currentDigest[key] ?? '') !== String(baseDigest[key] ?? ''));
-        data.base_version = Number.isInteger(Number(__kbEditBaseVersion)) ? Number(__kbEditBaseVersion) : undefined;
+        data.base_version = Number.isInteger(__kbEditBaseVersion) ? __kbEditBaseVersion : undefined;
         data.base_values = baseDigest;
         data.changed_fields = changedFields;
         data.operation_id = data.operation_id || (window.crypto?.randomUUID ? window.crypto.randomUUID() : `kb-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -20000,6 +20098,24 @@ function __kbEditBuildSubmitPayload() {
 function __kbEditHandleConflict(conflict, data) {
     const current = conflict?.current || {};
     const currentVersion = Number(conflict?.current_version || current?.content_version || 0);
+    if (multiAccountEnabled) {
+        __kbEditSaveDraftNow();
+        window.alert('该知识已被其他人修改。当前草稿已保留。请核对服务器最新内容，确认后再继续编辑。\n\n' + JSON.stringify(current, null, 2));
+        if (!Number.isInteger(currentVersion) || currentVersion < 1 ||
+            !window.confirm('已核对以上服务器最新内容，并以此版本为基线继续编辑？')) {
+            return { action: 'cancel' };
+        }
+        const draft = __kbEditCollectDigest();
+        const baseline = {};
+        Object.keys(draft).forEach(key => {
+            const value = current?.[key];
+            baseline[key] = Array.isArray(value) ? value.join('\n') : (value ?? '');
+        });
+        __kbEditBaseVersion = currentVersion;
+        __kbEditInitialDigest = baseline;
+        showToast('已保留草稿，请核对内容后再次提交。', 'info', 6000);
+        return { action: 'rebase' };
+    }
     const choice = String(window.prompt(
         '检测到同字段并发修改，请选择：\n1 = 取消提交（保留当前草稿）\n2 = 拉取最新作为基线并继续编辑\n3 = 仍然覆盖（需要再次确认）',
         '2'
@@ -20611,6 +20727,7 @@ window.kbToggleReferenceCandidates = kbToggleReferenceCandidates;
 window.kbToggleReferenceCandidate = kbToggleReferenceCandidate;
 
 async function __kbEditLoadPendingActivity(wikiId) {
+    if (!accountCan('modification_records.view')) return;
     const panel = document.getElementById('kbEditPendingActivity');
     const text = document.getElementById('kbEditPendingActivityText');
     if (!panel || !text || !wikiId) return;
@@ -20635,6 +20752,8 @@ async function openKBEditModal(id = null, options = {}) {
     if (!modal || !form) return;
     options = options || {};
     const seq = ++__kbEditOpenSeq;
+    form.inert = true;
+    document.getElementById('saveKBItemBtn').disabled = true;
     __kbEditIsCreateMode = !id;
     __kbEditQualityContext = options.qualityTask || null;
     __kbEditWorkflowContext = options.workflowContext || null;
@@ -20670,6 +20789,7 @@ async function openKBEditModal(id = null, options = {}) {
     try { __kbAnswerScheduleLayoutRefresh(); } catch {}
     __kbEditScheduleTopReset();
 
+    __kbEditBaseVersion = null;
     if (id) {
         const item = options.item || currentKBData.find(i => String(i.question_wiki_id) === String(id) || String(i.id) === String(id));
         if (item) {
@@ -20785,6 +20905,7 @@ async function openKBEditModal(id = null, options = {}) {
     try { __kbEditBindDirtyChecker(); } catch {}
     __kbEditSyncProductCategoryFromNames();
     __kbEditSyncAnswerType();
+    form.inert = false;
     __kbEditCaptureInitialState(!id);
     await __kbEditRefreshReleaseOptionsVisibility();
     if (seq !== __kbEditOpenSeq || !modal.classList.contains('is-open')) return;
@@ -20793,6 +20914,7 @@ async function openKBEditModal(id = null, options = {}) {
         const savedText = __kbEditFormatTime(draft.savedAt);
         const shouldRestore = confirm(`检测到未提交草稿${savedText ? `（保存于 ${savedText}）` : ''}，是否恢复？`);
         if (shouldRestore) {
+            if (multiAccountEnabled && id) __kbEditBaseVersion = draft.baseVersion ?? null;
             __kbEditRestoreDraftDigest(draft.digest);
             __kbEditTouched = true;
             __kbEditRefreshDirtyState();
@@ -23388,6 +23510,7 @@ function recordMatrixPendingChange(change) {
             old_is_configured: !!change.old_is_configured,
             new_is_configured: !!change.new_is_configured,
             edit_source: change.edit_source || '',
+            expected_version: change.expected_version, kb_version: change.kb_version,
             updated_at: Date.now()
         });
         return;
@@ -23398,6 +23521,8 @@ function recordMatrixPendingChange(change) {
         prev.old_is_configured = !!change.old_is_configured;
     }
     if (change.edit_source) prev.edit_source = change.edit_source;
+    prev.expected_version = change.expected_version;
+    prev.kb_version = change.kb_version;
     prev.updated_at = Date.now();
 
     if (prev.old_is_configured === prev.new_is_configured) {
@@ -24801,19 +24926,53 @@ function setupMatrixColumnModelFilterUI() {
     renderMatrixColumnModelSelectedChips();
 }
 
+function matrixRowVersions(row, columns = matrixColumns) {
+    if (!row) return null;
+    return Object.fromEntries(columns.map(product => {
+        const cell = row.products?.[product];
+        const version = cell ? cell.matrix_version : 0;
+        return [product, Number.isSafeInteger(version) && version >= 0 ? version : null];
+    }));
+}
+
+function rememberMatrixSelection(id) {
+    const row = currentMatrixData.find(item => String(item.question_wiki_id) === String(id));
+    selectedMatrixVersions.set(String(id), matrixRowVersions(row));
+}
+
+function matrixSelectedExpectedVersions(ids, product) {
+    if (!multiAccountEnabled) return undefined;
+    const versions = {};
+    for (const id of ids) {
+        const version = selectedMatrixVersions.get(String(id))?.[product];
+        if (!Number.isSafeInteger(version) || version < 0) {
+            throw new Error('所选记录缺少可信矩阵版本，请重新加载后重新选择');
+        }
+        versions[String(id)] = version;
+    }
+    return versions;
+}
+
 async function toggleMatrixConfig(wiki_id, product_name, new_status, cellElement) {
     const originalHtml = cellElement.innerHTML;
     cellElement.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
     const rowBefore = currentMatrixData.find(r => r.question_wiki_id === wiki_id);
     const oldStatus = !!(rowBefore && rowBefore.products && rowBefore.products[product_name] && rowBefore.products[product_name].is_configured);
+    const expectedVersion = matrixRowVersions(rowBefore)?.[product_name];
+    if (multiAccountEnabled && !Number.isInteger(expectedVersion)) {
+        cellElement.innerHTML = originalHtml;
+        showToast('缺少可信矩阵版本，请刷新后再修改', 'error');
+        return;
+    }
     try {
         const res = await api('/matrix/update', 'POST', {
             question_wiki_id: wiki_id,
             product_name: product_name,
-            is_configured: new_status
+            is_configured: new_status,
+            ...(multiAccountEnabled ? { expected_version: expectedVersion } : {})
         });
-        if (res.error) {
-            showToast(res.error, 'error');
+        if (!res.success) {
+            showToast(res.message || res.error, 'error');
             cellElement.innerHTML = originalHtml;
             return;
         }
@@ -24821,6 +24980,7 @@ async function toggleMatrixConfig(wiki_id, product_name, new_status, cellElement
         if (row) {
             if (!row.products[product_name]) row.products[product_name] = {};
             row.products[product_name].is_configured = new_status;
+            row.products[product_name].matrix_version = res.matrix_version;
             row.products[product_name].manual_edit = true;
             row.products[product_name].edit_source = 'cell';
             if (Object.prototype.hasOwnProperty.call(res, 'source_products')) {
@@ -24840,7 +25000,7 @@ async function toggleMatrixConfig(wiki_id, product_name, new_status, cellElement
             product_name: product_name,
             old_is_configured: oldStatus,
             new_is_configured: !!new_status,
-            edit_source: 'cell'
+            expected_version: res.matrix_version, edit_source: 'cell'
         });
     } catch (e) {
         cellElement.innerHTML = originalHtml;
@@ -24852,15 +25012,25 @@ function toggleSelectAllMatrix() {
     const checked = document.getElementById('matrixSelectAll').checked;
     document.querySelectorAll('.matrix-row-check').forEach(cb => {
         cb.checked = checked;
-        if (checked) selectedMatrixRows.add(cb.value);
-        else selectedMatrixRows.delete(cb.value);
+        if (checked) {
+            if (!selectedMatrixRows.has(cb.value)) rememberMatrixSelection(cb.value);
+            selectedMatrixRows.add(cb.value);
+        } else {
+            selectedMatrixRows.delete(cb.value);
+            selectedMatrixVersions.delete(String(cb.value));
+        }
     });
     updateMatrixBulkToolbarState();
 }
 
 function toggleMatrixRow(id) {
-    if (selectedMatrixRows.has(id)) selectedMatrixRows.delete(id);
-    else selectedMatrixRows.add(id);
+    if (selectedMatrixRows.has(id)) {
+        selectedMatrixRows.delete(id);
+        selectedMatrixVersions.delete(String(id));
+    } else {
+        rememberMatrixSelection(id);
+        selectedMatrixRows.add(id);
+    }
 
     const allChecked = Array.from(document.querySelectorAll('.matrix-row-check')).every(cb => cb.checked);
     const selectAll = document.getElementById('matrixSelectAll');
@@ -24883,6 +25053,7 @@ function updateMatrixBulkToolbarState() {
 
 function cancelMatrixSelection() {
     selectedMatrixRows.clear();
+    selectedMatrixVersions.clear();
     document.querySelectorAll('.matrix-row-check').forEach(cb => cb.checked = false);
     const selectAll = document.getElementById('matrixSelectAll');
     if (selectAll) {
@@ -24965,16 +25136,20 @@ async function confirmMatrixBulkConfigModal() {
             edit_source: 'bulk'
         };
     }).filter(c => c.old_is_configured !== c.new_is_configured);
-
+    let saved = false;
     try {
+        const expectedVersions = matrixSelectedExpectedVersions(Array.from(selectedMatrixRows), product);
         const res = await api('/matrix/batch_update', 'POST', {
             question_wiki_ids: Array.from(selectedMatrixRows),
             product_name: product,
-            is_configured: isConfigured
+            is_configured: isConfigured,
+            ...(multiAccountEnabled ? { expected_versions: expectedVersions } : {})
         });
-        if (res.error) showToast('批量操作失败: ' + res.error, 'error');
+        if (!res.success) showToast('批量操作失败: ' + (res.message || res.error), 'error');
         else {
-            changesToRecord.forEach(recordMatrixPendingChange);
+            saved = true;
+            changesToRecord.forEach(change => recordMatrixPendingChange({ ...change,
+                expected_version: res.matrix_versions?.[change.question_wiki_id] }));
             showToast(`批量操作完成！成功更新/创建: ${res.updated} 条记录`, 'success');
             cancelMatrixSelection();
             loadMatrixData(matrixCurrentPage);
@@ -24982,7 +25157,7 @@ async function confirmMatrixBulkConfigModal() {
     } catch (e) {
         showToast('批量操作异常: ' + e.message, 'error');
     } finally {
-        closeMatrixBulkConfigModal();
+        if (saved) closeMatrixBulkConfigModal();
     }
 }
 
@@ -25243,7 +25418,7 @@ async function pollCopyConfigProgress(operationId) {
 }
 
 function getCopyReviewPayload() {
-    const enabled = !!document.getElementById('copyReviewEnabled')?.checked;
+    const enabled = multiAccountEnabled || !!document.getElementById('copyReviewEnabled')?.checked;
     const methods = [];
     if (document.getElementById('copyReviewParameterCheck')?.checked) methods.push('parameter_check');
     if (document.getElementById('copyReviewManualAi')?.checked) methods.push('manual_difference_ai');
@@ -26282,7 +26457,7 @@ async function loadNewProductEntryBatches() {
             const action = batch.status === 'ready_to_submit' ? '查看提交清单' : '继续处理';
             const deleteTitle = batch.status === 'submitted' ? '删除已提交批次记录' : '删除未提交批次';
             const deleteAction = batch.can_delete
-                ? `<button type="button" class="new-product-entry-batch-delete" data-batch-status="${escapeHtml(batch.status || '')}" title="${deleteTitle}" aria-label="删除 ${source} 到 ${targets} 的复核批次" onclick="deleteCloneReviewBatch('${batchId}', this)"><i class="fas fa-trash-alt" aria-hidden="true"></i></button>`
+                ? `<button type="button" class="new-product-entry-batch-delete" data-batch-revision="${escapeHtml(batch.revision || '')}" data-batch-status="${escapeHtml(batch.status || '')}" title="${deleteTitle}" aria-label="删除 ${source} 到 ${targets} 的复核批次" onclick="deleteCloneReviewBatch('${batchId}', this)"><i class="fas fa-trash-alt" aria-hidden="true"></i></button>`
                 : '';
             return `<div class="new-product-entry-batch-row"><div class="new-product-entry-batch-main"><strong>${source} → ${targets}</strong><small>${state} · ${count} 条 · ${created}</small></div><div class="new-product-entry-batch-actions"><button type="button" class="action-btn btn-secondary-outline" onclick="openCloneReviewWorkspace('${batchId}')">${action}</button>${deleteAction}</div></div>`;
         }).join('');
@@ -26305,7 +26480,7 @@ async function deleteCloneReviewBatch(batchId, button) {
     if (!confirm(message)) return;
     if (button) button.disabled = true;
     try {
-        const result = await api(`/matrix/clone-review/${encodeURIComponent(batchId)}`, 'DELETE');
+        const result = await api(`/matrix/clone-review/${encodeURIComponent(batchId)}`, 'DELETE', { expected_revision: button?.dataset?.batchRevision || activeBatch?.revision });
         if (!result?.success) throw new Error(result?.message || '服务未确认删除结果');
         clearNewProductPendingChanges(result.removed_changes || activeBatch?.expected_submit_changes || []);
         if (activeBatch) {
@@ -31072,7 +31247,14 @@ window.addEventListener('DOMContentLoaded', async () => {
   try {
       const status = await api('/status');
       if (status.logged_in) {
+        multiAccountEnabled = Boolean(status.role);
         currentUser = status.username;
+        if (multiAccountEnabled) {
+            const accountKey = encodeURIComponent(status.username) + ':';
+            KB_EDIT_DRAFT_KEY_PREFIX = 'kb_edit_draft_v2:' + accountKey;
+            KB_EDIT_PENDING_SYNC_KEY = 'kb_edit_pending_sync_v2:' + accountKey;
+        }
+        initializeAccountControls(status);
         const userEl = document.getElementById('currentUser');
         if (userEl) userEl.textContent = currentUser;
         showLogin(false);
@@ -31088,10 +31270,30 @@ window.addEventListener('DOMContentLoaded', async () => {
           return;
         }
 
-        // Initial load (main app page)
-        switchTab('kbView');
-        await loadKBProductCategoryChips();
-        await loadActivityArchives();
+        // Multi-account members begin on an explicitly authorized module.
+        if (status.role === 'member') {
+          const granted = memberGrants;
+          const available = accountTabs;
+          document.querySelectorAll('.workbench-nav-btn').forEach(button => {
+            const tab = button.id.replace(/^tab-/, '');
+            button.style.display = available[tab] && granted.has(available[tab]) ? '' : 'none';
+          });
+          const firstTab = Object.keys(available).find(tab => granted.has(available[tab]));
+          if (firstTab) {
+            switchTab(firstTab);
+            if (firstTab === 'kbView') await loadKBProductCategoryChips();
+          } else {
+            document.querySelectorAll('.workbench-views > *').forEach(view => view.classList.add('d-none'));
+            const title = document.getElementById('currentModuleTitle');
+            if (title) title.textContent = '暂无已授权功能，请联系主账号';
+            const desc = document.getElementById('currentModuleDesc');
+            if (desc) desc.textContent = '授权后请刷新页面。';
+          }
+        } else {
+          switchTab('kbView');
+          await loadKBProductCategoryChips();
+          await loadActivityArchives();
+        }
       } else {
         showLogin(true);
       }
@@ -31839,6 +32041,7 @@ function insertOpsStepsFromEl(el) {
 window.insertOpsStepsFromEl = insertOpsStepsFromEl;
 
 async function loadOpsLibrariesForToolbar(force = false) {
+    if (memberGrants) return;
     const now = Date.now();
     if (!force && __opsLibCache.ts && (now - __opsLibCache.ts) < 30_000 && __opsLibCache.app && __opsLibCache.product) {
         return;

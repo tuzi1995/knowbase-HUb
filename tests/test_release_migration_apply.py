@@ -16,5 +16,6 @@ def test_digest_is_stable_and_order_independent():
 def test_migration_uses_canonical_local_config_and_sql():
     assert release_migration_apply.CONFIG.name == 'supabase_config_local.json'
     assert release_migration_apply.EXPAND.name == '20260921_new_product_release_expand.sql'
-    assert release_migration_apply.CONFIG.is_file()
+    # Production credentials are intentionally absent from a clean checkout.
+    # Parsing the target is verified separately using a synthetic config fixture.
     assert release_migration_apply.EXPAND.is_file()
