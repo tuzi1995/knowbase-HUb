@@ -28,7 +28,7 @@ def validate_postgres(config):
                 raise RuntimeError('Multi-account PostgreSQL receipt migration is required')
             cursor.execute("SELECT prosrc FROM pg_proc WHERE oid=to_regprocedure('public.submit_matrix_changes_unified(text,text,text,jsonb)')")
             row = cursor.fetchone()
-            expected = re.search(r'AS \$\$(.*?)\$\$;', MATRIX_SQL.read_text(), re.S).group(1).strip()
+            expected = re.search(r'AS \$\$(.*?)\$\$;', MATRIX_SQL.read_text(encoding='utf-8'), re.S).group(1).strip()
             if not row or row[0].strip() != expected:
                 raise RuntimeError('Multi-account matrix function migration is required')
             cursor.execute("SELECT enabled FROM public.release_migration_exit_switch WHERE switch_name='new_product_release'")

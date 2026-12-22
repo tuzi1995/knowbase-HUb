@@ -52,7 +52,7 @@ def prepare(sqlite_path, pg_config, backup_dir, writes_stopped=False, check_only
         with connection.cursor() as cursor:
             cursor.execute("SET LOCAL lock_timeout = '10s'")
             for path in (Path(__file__).with_name('migrate_multi_account.sql'), readiness.MATRIX_SQL):
-                sql = path.read_text().strip()
+                sql = path.read_text(encoding='utf-8').strip()
                 if not sql.startswith('BEGIN;') or not sql.endswith('COMMIT;'):
                     raise RuntimeError('Migration transaction wrappers changed')
                 cursor.execute(sql[len('BEGIN;'):-len('COMMIT;')])
