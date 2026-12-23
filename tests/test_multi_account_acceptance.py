@@ -56,7 +56,7 @@ def pg(cluster, accounts, monkeypatch, tmp_path):
             link_type text,link_url text,update_time timestamptz,product_category_name text,
             content_version int DEFAULT 1, review_status text DEFAULT 'unadjusted',content_lifecycle_status text);
         CREATE TABLE knowledge_base_modifications (LIKE knowledge_base_v1, id bigserial PRIMARY KEY,
-            kb_id text, modifier text, modification_time timestamptz, change_type text, change_meta jsonb,
+            kb_id text, modifier text, modification_time timestamptz, archived_at timestamptz, change_type text, change_meta jsonb,
             operation_id text, base_version int, committed_version int, submitted_version int, conflict_resolution text);
         CREATE TABLE kb_tags(id text PRIMARY KEY, name text, created_at timestamptz);
         CREATE TABLE kb_item_tags(question_wiki_id text,tag_id text,library_type text);
@@ -97,6 +97,43 @@ def pg(cluster, accounts, monkeypatch, tmp_path):
         yield cur, accounts, svc
     finally:
         connection.close()
+
+
+def test_owner_mapping_rejects_incomplete_item_without_writing(pg):
+    cursor, owner, _ = pg
+    response = owner.post('/api/smart_mapping/submit', json={
+        'table': 'knowledge_base_v1', 'items': [{}],
+    }, headers=ORIGIN)
+    assert response.status_code == 200
+    assert response.json['success_count'] == 0
+    assert response.json['failed_count'] == 1
+    assert '适用型号不能为空' in response.json['failures'][0]['message']
+    cursor.execute('SELECT count(*) FROM knowledge_base_v1')
+    assert cursor.fetchone() == (2,)
+    cursor.execute('SELECT count(*) FROM knowledge_base_modifications')
+    assert cursor.fetchone() == (0,)
+
+
+def test_kb_modifications_show_and_export_the_signed_in_editor(pg):
+    import csv
+    import io
+
+    _, owner, _ = pg
+    writer, _ = member_client(owner, 'editor', 'knowledge_base.view knowledge_base.edit')
+    for client, wiki_id in [(owner, 'K1'), (writer, 'K2')]:
+        payload = dict(question_wiki_id=wiki_id, answer='更新', base_version=1,
+                       operation_id='change-' + wiki_id, modifier='ignored')
+        result = client.post('/api/kb/update', json=payload, headers=ORIGIN)
+        assert result.status_code == 200, result.json
+    url = '/api/kb/modifications'
+    rows = owner.get(url).json['data']
+    assert {row['kb_id']: row['modifier'] for row in rows} == {'K1': 'admin', 'K2': 'editor'}
+    filtered = owner.get(url + '?modifier=editor').json['data']
+    assert [row['kb_id'] for row in filtered] == ['K2']
+    export = owner.get(url + '/export_raw?modifier=editor')
+    assert export.status_code == 200, export.json
+    records = csv.DictReader(io.StringIO(export.data.decode('utf-8-sig')))
+    assert [(row['question_wiki_id'], row['modifier']) for row in records] == [('K2', 'editor')]
 
 
 def test_two_real_kb_writers_batch_and_audit_failure(pg):
@@ -290,6 +327,14 @@ def test_two_browser_sessions_conflict_and_revocation(pg):
             admin.remove_listener('dialog', dismiss_dialog)
             admin.on('dialog', lambda dialog: dialog.accept())
             admin.reload()
+            admin.locator('#tab-modificationsView').click()
+            admin.locator('#modSearchModifier').fill('admin')
+            with admin.expect_response('**/kb/modifications?*modifier=admin*'):
+                admin.locator('#modSearchModifier').press('Enter')
+            admin.locator('#modTableBody td:nth-child(4)').get_by_text('admin', exact=True).wait_for()
+            admin.locator('#modTableBody button[title="查看详情"]').first.click()
+            admin.locator('#modDetailsMeta').filter(has_text='操作人: admin').wait_for()
+            admin.locator('#modDetailsModal .close-modal-btn').click()
             admin.get_by_role('button', name='账号管理', exact=True).click()
             with admin.expect_response(lambda response: response.request.method == 'DELETE' and '/api/accounts/' in response.url) as removed:
                 admin.get_by_role('button', name='删除子账号', exact=True).click()
@@ -516,3 +561,197 @@ print('wsgi-multi-account-ready')
                             env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr + result.stdout
     assert 'wsgi-multi-account-ready' in result.stdout
+
+
+def test_comparison_only_reads_selected_knowledge(pg):
+    _, owner, _ = pg
+    member, _ = member_client(owner, 'compare-only', 'kb_compare.view')
+    assert member.get('/api/kb/data').status_code == 403
+    res = member.get('/api/kb/compare/rows?ids=K1&page=1&pageSize=1')
+    assert res.status_code == 200
+    assert [row['question_wiki_id'] for row in res.json['data']] == ['K1']
+
+
+def test_member_workbench_navigation_and_permission_editor(accounts, monkeypatch, frontend_dist):
+    from werkzeug.serving import make_server
+    sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
+    member = accounts.post('/api/accounts', json={'username': 'nav-reader'}, headers=ORIGIN).json
+    monkeypatch.setattr(server, '_STATIC_DIR', str(frontend_dist))
+    monkeypatch.setattr(server.app, 'static_folder', str(frontend_dist))
+    # Retain the real authorization middleware, replacing business I/O with empty datasets.
+    def empty(**kwargs):
+        return server.jsonify(success=True, data=[], rows=[], items=[], months=[], records=[], tasks=[], pools=[])
+    for rule in server.app.url_map.iter_rules():
+        if rule.rule.startswith('/api/') and not rule.rule.startswith(('/api/accounts', '/api/status')):
+            monkeypatch.setitem(server.app.view_functions, rule.endpoint, empty)
+    http = make_server('127.0.0.1', 0, server.app, threaded=True)
+    thread = threading.Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    origin = 'http://127.0.0.1:' + str(http.server_port)
+    try:
+        with sync_playwright() as p:
+            shells = sorted((Path.home() / 'Library/Caches/ms-playwright').glob('chromium_headless_shell-*/*/chrome-headless-shell'))
+            browser = p.chromium.launch(executable_path=str(shells[-1]) if shells else None)
+            def login(username, password):
+                page = browser.new_page(viewport={'width': 1500, 'height': 900})
+                page.set_default_timeout(5000)
+                page.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin + '/') else r.abort())
+                page.goto(origin)
+                page.locator('#username').fill(username)
+                page.locator('#password').fill(password)
+                page.locator('#loginBtn').click()
+                page.locator('#currentUser').filter(has_text=username).wait_for(state='attached')
+                return page
+            admin = login('admin', 'admin-password')
+            admin.get_by_role('button', name='账号管理', exact=True).click()
+            admin.get_by_role('button', name='配置权限').click()
+            media = admin.get_by_role('group', name='多媒体', exact=True)
+            all_permissions = admin.get_by_role('checkbox', name='全选所有权限', exact=True)
+            all_media = media.get_by_role('checkbox', name='全选', exact=True)
+            actions = admin.locator('.am-check input')
+            all_permissions.wait_for()
+            assert admin.locator('.am-fieldset .am-select-all').count() == 18
+            assert not all_permissions.is_checked()
+            admin.get_by_role('button', name='显示功能说明').click()
+            admin.get_by_role('button', name='收起功能说明').wait_for()
+            assert media.locator('.am-help p').filter(has_text='单独同步多媒体 · 高级业务').count() == 1
+            admin.get_by_role('button', name='收起功能说明').click()
+            all_permissions.check()
+            delegation = admin.get_by_label('账号管理 · 创建和管理直属下级', exact=True)
+            assert not delegation.is_checked()
+            assert actions.count() == admin.locator('.am-check input:checked').count()
+            assert all_media.is_checked()
+            all_media.uncheck()
+            assert media.locator('.am-check input:checked').count() == 0
+            assert admin.locator('.am-check input:not(:checked)').count() == media.locator('.am-check input').count()
+            assert all_permissions.evaluate('(node) => node.indeterminate')
+            all_permissions.check()
+            all_permissions.uncheck()
+            assert admin.locator('.am-check input:checked').count() == 0
+            media.locator('.am-check').filter(has_text='导入与编辑').click()
+            assert media.get_by_label('查看').is_checked()
+            assert all_media.evaluate('(node) => node.indeterminate')
+            all_media.check()
+            assert media.locator('.am-check input:not(:checked)').count() == 0
+            assert admin.locator('.am-check input:checked').count() == media.locator('.am-check input').count()
+            media.get_by_label('查看').uncheck()
+            assert not media.get_by_label('导入与编辑').is_checked()
+            assert not all_permissions.evaluate('(node) => node.indeterminate || node.checked')
+            media.get_by_label('查看').check()
+            assert admin.locator('.am-fieldset').count() == 18
+            admin.get_by_role('button', name='保存权限').click()
+            admin.get_by_role('button', name='配置权限').wait_for()
+            admin.get_by_role('button', name='配置权限').click()
+            assert all_media.evaluate('(node) => node.indeterminate')
+            assert all_permissions.evaluate('(node) => node.indeterminate')
+            assert admin.locator('.am-check input:checked').count() == 1
+            delegation.check()
+            admin.get_by_role('button', name='保存权限').click()
+            admin.get_by_role('button', name='配置权限').wait_for()
+            page = login('nav-reader', member['temporary_password'])
+            page.locator('#linkView.is-active-view').wait_for()
+            assert not page.locator('#openLinkImportModalBtn').is_visible()
+            page.get_by_role('button', name='账号管理', exact=True).click()
+            page.get_by_text('暂无账号', exact=True).wait_for()
+            assert page.get_by_role('button', name='查看账号操作记录').count() == 0
+            page.get_by_label('子账号用户名').fill('nav-child')
+            page.get_by_label('设置密码', exact=True).fill('synthetic-nav-child')
+            page.get_by_role('button', name='创建子账号').click()
+            page.get_by_text('nav-child', exact=True).wait_for()
+            assert page.locator('.am-account').count() == 1
+            page.get_by_role('button', name='配置权限').click()
+            page.get_by_role('group', name='多媒体', exact=True).wait_for()
+            assert page.locator('.am-fieldset').count() == 1
+            assert page.get_by_label('账号管理 · 创建和管理直属下级').count() == 0
+            page.get_by_role('checkbox', name='全选所有权限', exact=True).check()
+            page.get_by_role('button', name='保存权限').click()
+            page.get_by_role('button', name='配置权限').wait_for()
+            child = login('nav-child', 'synthetic-nav-child')
+            child.locator('#linkView.is-active-view').wait_for()
+            assert child.get_by_role('button', name='账号管理', exact=True).count() == 0
+            child.close()
+            admin.get_by_role('button', name='关闭账号管理').click()
+            admin.get_by_role('button', name='账号管理', exact=True).click()
+            admin.locator('.am-account').filter(has_text='nav-child').get_by_text('创建人 · nav-reader').wait_for()
+            assert admin.locator('.am-account').count() == 3
+            tabs = page.request.get(origin + '/api/status').json()['account_tabs']
+            denied = []
+            page.on('response', lambda r: denied.append(r.url) if r.status == 403 else None)
+            for tab, key in tabs.items():
+                module = key.split('.')[0]
+                if module in ('knowledge_base', 'matrix', 'modification_records', 'new_product_entry'):
+                    continue
+                payload = {'permissions': [{'module': module, 'action': 'view'}]}
+                assert accounts.patch('/api/accounts/' + str(member['user_id']), json=payload, headers=ORIGIN).status_code == 200
+                page.reload()
+                page.locator('#' + tab + '.is-active-view').wait_for()
+                page.evaluate("filterWorkbenchNav('知识库'); filterWorkbenchNav(''); switchTab('kbView')")
+                assert page.locator('.workbench-nav-btn:visible').evaluate_all('(nodes) => nodes.map(n => n.id)') == ['tab-' + tab]
+                assert page.locator('#' + tab).is_visible()
+                page.wait_for_load_state('networkidle')
+                if module == 'smart_mapping':
+                    assert page.evaluate('smGetCompareCacheKeys()') == ['sm_compare_cache_v2:account:nav-reader']
+                if module == 'data_settings':
+                    assert not page.get_by_role('button', name='打开 AI 配置').is_visible()
+                    assert page.get_by_role('button', name='下载模板', exact=True).is_visible()
+                    show_import = page.get_by_role('button', name='打开导入面板')
+                    sync = page.locator('#syncDownstreamBtn')
+                    assert not show_import.is_visible() and not sync.is_visible()
+                    for action in ('import', 'sync'):
+                        grants = [{'module': module, 'action': a} for a in ('view', action)]
+                        assert accounts.patch('/api/accounts/' + str(member['user_id']), json={'permissions': grants}, headers=ORIGIN).status_code == 200
+                        page.reload()
+                        page.locator('#dataSettingsView.is-active-view').wait_for()
+                        assert show_import.is_visible() == (action == 'import')
+                        assert sync.is_visible() == (action == 'sync')
+                        assert not page.locator('#syncDuplicateIndexBtn').is_visible()
+                        if action == 'import':
+                            show_import.click()
+                            assert page.get_by_role('radio', name='批量新增').is_checked()
+                            assert page.locator('#importKBPanel input[type=radio]').count() == 1
+                            assert not page.locator('#deleteMissingIds').is_visible()
+                            assert not page.locator('#pullLatestMailBtn').is_visible()
+            assert not denied, denied
+            browser.close()
+    finally:
+        http.shutdown()
+        http.server_close()
+        thread.join(5)
+
+
+def test_data_settings_append_only_import(pg, monkeypatch, tmp_path):
+    import io
+    cur, owner, _ = pg
+    monkeypatch.setattr(server, '_KB_V1_SYNC_ARTIFACT_DIR', str(tmp_path / 'snapshots'))
+    member, _ = member_client(owner, 'importer', 'data_settings.view data_settings.import')
+    def upload(content, path='import'):
+        data = {'mode': 'append', 'file': (io.BytesIO(content.encode()), 'items.csv')}
+        return member.post('/api/kb/' + path, data=data, headers=ORIGIN)
+    text = 'ID,问题,答案\nK1,已有问题,覆盖尝试\nK3,新增问题,新增答案\n'
+    preview = upload(text, 'check_duplicates')
+    assert preview.status_code == 200 and preview.json['duplicates_count'] == preview.json['new_count'] == 1
+    result = upload(text)
+    assert result.status_code == 200, result.json
+    assert result.json['stats'] == dict(added=1, skipped=1, updated=0, total=2)
+    assert 'sync_event_error' not in result.json and 'sync_event' not in result.json
+    assert upload(text).json['count'] == 0
+    cur.execute('SELECT question_wiki_id, answer, content_version FROM knowledge_base_v1 ORDER BY 1')
+    assert cur.fetchall() == [('K1', '原答案', 1), ('K2', '原答案', 1), ('K3', '新增答案', 1)]
+    cur.execute('SELECT kb_id,modifier,committed_version FROM knowledge_base_modifications')
+    assert cur.fetchall() == [('K3', 'importer', 1)]
+    assert upload('ID,问题,答案\n,缺少编号,答案\n').status_code == 400
+    cur.execute("ALTER TABLE knowledge_base_modifications ADD CONSTRAINT block_log CHECK (kb_id <> 'K5')")
+    assert upload('ID,问题,答案\nK4,问题,答案\nK5,测试回滚,答案\n').status_code == 500
+    cur.execute('SELECT count(*) FROM knowledge_base_v1')
+    assert cur.fetchone()[0] == 3
+    from openpyxl import load_workbook
+    book = load_workbook(io.BytesIO(member.get('/api/kb/template').data))
+    sheet = book.active
+    sheet['A2'], sheet['P2'], sheet['Q2'] = '0012', 'P1', '分类'
+    bookfile = io.BytesIO()
+    book.save(bookfile)
+    bookfile.seek(0)
+    result = member.post('/api/kb/import', data={'mode': 'append', 'file': (bookfile, 'template.xlsx')}, headers=ORIGIN)
+    assert result.status_code == 200, result.json
+    cur.execute("SELECT product_name, product_category_name FROM knowledge_base_v1 WHERE question_wiki_id='0012'")
+    assert cur.fetchone() == ('P1', '分类')

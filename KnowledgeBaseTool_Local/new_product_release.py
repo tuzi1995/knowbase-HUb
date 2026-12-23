@@ -445,10 +445,12 @@ class MemoryReleaseRepository:
             association = self.associations[self._association_key(pending["kb_id"], model_id)]
             association.update({"content_binding_mode": "pending_chain", "pending_id": pending_id, "updated_at": _utc_now()})
 
-    def replace_pending(self, pending_id, snapshot, actor="system", public_kb_confirmed=False):
+    def replace_pending(self, pending_id, snapshot, actor="system", public_kb_confirmed=False, patch_content=False):
         old = self.pending.get(str(pending_id or ""))
         if not old or old["status"] != "pending_release":
             raise ReleaseConflict("pending 不存在或不可修订", code="pending_not_replaceable")
+        if patch_content:
+            snapshot = {**(old.get("pending_snapshot") or {}), **snapshot}
         old["status"] = "superseded"
         new_id = f"P-{uuid.uuid4().hex}"
         new = deepcopy(old)
@@ -1077,6 +1079,8 @@ class PostgresReleaseRepository:
                 "updated_at": application["updated_at"],
             }, ("request_id",))
         for pending in repository.pending.values():
+            if pending['status'] == 'superseded':
+                continue  # A replacement inherits the same (knowledge ID, sequence) projection key.
             self._upsert_available(cur, "product_release_pending_version", {
                 "question_wiki_id": pending["kb_id"], "pending_version": pending["sequence_no"],
                 "pending_id": pending["pending_id"], "sequence_no": pending["sequence_no"],
@@ -1446,7 +1450,11 @@ class ProductReleaseService:
     def replace_pending(self, pending_id, payload):
         ready, _, reasons = self._gate()
         if not ready: return self._blocked("replace_pending", "；".join(reasons))
-        try: return {"ok": True, "pending": self.repository.replace_pending(pending_id, payload.get("snapshot") or {}, actor=payload.get("actor") or "system", public_kb_confirmed=bool(payload.get("public_kb_confirmed")))}
+        try:
+            options = {"patch_content": True} if payload.get('_multi_account') else {}
+            return {"ok": True, "pending": self.repository.replace_pending(
+                pending_id, payload.get("snapshot") or {}, actor=payload.get("actor") or "system",
+                public_kb_confirmed=bool(payload.get("public_kb_confirmed")), **options)}
         except ReleaseConflict as exc: return self._blocked("replace_pending", str(exc), 409, code=exc.code, details=exc.details)
 
     def cancel_pending(self, pending_id, payload):

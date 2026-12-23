@@ -4,6 +4,7 @@ import pytest
 from werkzeug.security import generate_password_hash
 
 import account_store
+import account_policy
 import server
 
 
@@ -64,9 +65,52 @@ def test_password_reset_invalidates_old_session_and_origin_is_required(accounts)
     assert member.post('/login', json={'username': 'bob', 'password': reset.json['temporary_password']}, headers=ORIGIN).status_code == 200
 
 
+def test_admin_sets_and_resets_member_password_without_previous_password(accounts):
+    assert accounts.get('/api/accounts').json.get('supports_custom_password') is True
+    credentials = {'username': 'editor', 'password': 'Abc123'}
+    created = accounts.post('/api/accounts', json=credentials, headers=ORIGIN)
+    assert created.status_code == 201
+    assert set(created.json) == {'success', 'user_id'}
+    reset = f"/api/accounts/{created.json['user_id']}/reset-password"
+    member = server.app.test_client()
+    assert member.post('/login', json=credentials, headers=ORIGIN).status_code == 200
+    new = {'password': 'Def456'}
+    assert member.post('/api/accounts', json={'username': 'other', **new}, headers=ORIGIN).status_code == 403
+    assert member.post(reset, json=new, headers=ORIGIN).status_code == 403
+    owner_id = next(row['id'] for row in accounts.get('/api/accounts').json['accounts'] if row['role'] == 'owner')
+    assert accounts.post(f'/api/accounts/{owner_id}/reset-password', json=new, headers=ORIGIN).status_code == 400
+    for invalid in ('', '12345', '      ', None, 123456, ['abcdef']):
+        payload = {'password': invalid}
+        assert accounts.post('/api/accounts', json={'username': 'invalid', **payload}, headers=ORIGIN).status_code == 400
+        assert accounts.post(reset, json=payload, headers=ORIGIN).status_code == 400
+    assert member.get('/api/status').status_code == 200
+    response = accounts.post(reset, json=new, headers=ORIGIN)
+    assert response.status_code == 200 and response.json == {'success': True}
+    assert member.get('/api/status').status_code == 401
+    assert member.post('/login', json=credentials, headers=ORIGIN).status_code == 401
+    assert member.post('/login', json={**credentials, **new}, headers=ORIGIN).status_code == 200
+    audit = accounts.get('/api/account-audit').get_data(as_text=True)
+    assert credentials['password'] not in audit and new['password'] not in audit
+
+
+def test_member_login_failure_has_same_guidance_for_disabled_and_wrong_password(accounts):
+    credentials = {'username': 'qa_test', 'password': 'Abc123'}
+    user_id = accounts.post('/api/accounts', json=credentials, headers=ORIGIN).json['user_id']
+    member = server.app.test_client()
+    wrong = member.post('/login', json={**credentials, 'password': 'wrong'}, headers=ORIGIN)
+    assert accounts.patch(f'/api/accounts/{user_id}', json={'active': False}, headers=ORIGIN).status_code == 200
+    disabled = member.post('/login', json=credentials, headers=ORIGIN)
+    assert wrong.status_code == disabled.status_code == 401
+    assert wrong.json == disabled.json
+    assert '重置密码' in wrong.json['message']
+
+
 def test_owner_uses_same_version_guards_and_legacy_paths_are_closed(accounts):
-    for path in ('/api/kb/import', '/api/kb/item', '/api/smart_mapping/submit', '/api/matrix/sync'):
+    for path in ('/api/kb/import', '/api/kb/item'):
         assert accounts.post(path, json={}, headers=ORIGIN).status_code == 409
+    # The owner may synchronize a live matrix, so keep this test away from the
+    # configured external store and verify only that the route is registered.
+    assert account_policy.ROUTES[('POST', '/api/matrix/sync')] == 'matrix.sync'
     for path, payload in [
         ('/api/kb/update', {'question_wiki_id': 'KB-001'}),
         ('/api/matrix/update', {'question_wiki_id': 'KB-001', 'product_name': 'Model A', 'is_configured': True}),
@@ -284,3 +328,175 @@ def test_delete_member_invalidates_session_and_cannot_delete_owner(accounts):
     assert accounts.patch(f'/api/accounts/{target}', json={'active': True}, headers=ORIGIN).status_code == 400
     assert target not in [row['id'] for row in accounts.get('/api/accounts').json['accounts']]
     assert any(row['action'] == 'delete' and row['target'] == 'deleted-user' for row in accounts.get('/api/account-audit').json['entries'])
+
+
+def test_all_workbench_modules_can_be_granted_individually_and_revoked(accounts, monkeypatch):
+    from pathlib import Path
+    import re
+    import account_policy
+    catalog = accounts.get('/api/accounts').json
+    modules = [m['key'] for m in catalog['modules']]
+    html = (Path(server.__file__).parent / 'link_viewer/index.html').read_text()
+    tabs = re.findall('id="tab-([A-Za-z]+)"', html)
+    member, grant = member_client(accounts, 'workbench', '')
+    mapping = member.get('/api/status').json['account_tabs']
+    assert len(tabs) == len(modules) == 18
+    assert [mapping[t] for t in tabs] == [key + '.view' for key in modules]
+    assert set(modules) == set(catalog['available_permissions'])
+    routes = {r.rule: r.endpoint for r in server.app.url_map.iter_rules()}
+    # Replace only the underlying data handlers, retaining the session and permission checks.
+    for rule in server.app.url_map.iter_rules():
+        if not rule.rule.startswith('/api/') or rule.rule.startswith(('/api/accounts', '/api/status')):
+            continue
+        monkeypatch.setitem(server.app.view_functions, rule.endpoint, lambda **kwargs: server.jsonify(success=True))
+    def call(method, path):
+        assert path in routes
+        path = re.sub('<uuid:[^>]+>', '00000000-0000-0000-0000-000000000001', path)
+        path = re.sub('<[^>]+>', '1', path)
+        return member.open(path, method=method, headers=ORIGIN, json={}).status_code
+    for module in modules:
+        # Clone ownership and version checks require real batches and have separate coverage.
+        if module == 'new_product_entry':
+            continue
+        actions = catalog['available_permissions'][module]
+        assert 'view' in actions
+        grant(module + '.view')
+        assert member.get('/api/accounts').status_code == 403
+        for (method, path), policy in account_policy.ROUTES.items():
+            if not policy.startswith(module + '.') or ' ' in policy:
+                continue
+            assert policy.split('.')[1] in actions
+            assert call(method, path) == (200 if policy == module + '.view' else 403), path
+        grant(' '.join(module + '.' + action for action in actions))
+        for (method, path), policy in account_policy.ROUTES.items():
+            if policy.startswith(module + '.') and ' ' not in policy:
+                if path == '/api/matrix/sync':
+                    assert account_policy.ROUTES[(method, path)] == 'matrix.sync'
+                elif path == '/api/kb/import':
+                    assert member.post(path, data={'mode': 'append'}, headers=ORIGIN).status_code == 200
+                else:
+                    response = call(method, path)
+                    assert response == 200, path
+    grant(' '.join(key + '.' + action for key, actions in catalog['available_permissions'].items() for action in actions))
+    for path in ('/api/accounts', '/api/account-audit', '/api/ai/config', '/api/scoring/config'):
+        assert member.get(path).status_code == 403
+    for path in ('/api/kb/import', '/api/kb/import/mail/latest', '/api/smart_mapping/submit',
+                 '/api/ai/config', '/api/smart_mapping/embedding/config'):
+        assert call('POST', path) == 403
+    assert call('GET', '/api/smart_mapping/embedding/config') == 403
+    assert call('POST', '/api/kb/compare/commit') == 200
+    assert call('POST', '/api/kb/activity-archives') == 200
+    grant('modification_records.view modification_records.delete new_product_entry.view')
+    for path in ('/api/archives', '/api/pending-records', '/api/quality/tasks', '/api/governance/data'):
+        assert member.get(path).status_code == 403
+    assert member.delete('/api/archives/1', headers=ORIGIN).status_code == 403
+    grant('governance.delete')
+    assert call('POST', '/api/governance/delete') == 403
+    grant('')
+    assert member.get('/api/governance/data').status_code == 403
+
+
+def test_mapping_results_are_scoped_and_compare_requires_ids(accounts, monkeypatch):
+    member, grant = member_client(accounts, 'mapper', 'smart_mapping.view')
+    assert member.get('/api/smart_mapping/embedding/config').status_code == 403
+    monkeypatch.setattr(server, '_SM_JOBS', {'own': {'username': 'mapper'}, 'other': {'username': 'other'}})
+    monkeypatch.setattr(server, '_sm_cleanup', lambda: None)
+    monkeypatch.setattr(server, '_sm_db_get_job', lambda job_id: server.SmartMappingJob(username='other'))
+    for job in ('other', 'on-disk'):
+        assert member.get('/api/smart_mapping/compare/status?job_id=' + job).status_code == 404
+    assert member.get('/api/smart_mapping/compare/status?job_id=own').status_code == 200
+    grant('kb_compare.view')
+    assert member.get('/api/kb/data').status_code == 403
+    for ids in ('', ',', ','.join(['K'] * 81)):
+        assert member.get('/api/kb/compare/rows', query_string={'ids': ids}).status_code == 400
+
+
+def test_manager_scope_and_admin_visibility(accounts):
+    manager, grant = member_client(accounts, 'lead', 'accounts.manage knowledge_base.view knowledge_base.edit')
+    other, _ = member_client(accounts, 'other-lead', 'accounts.manage')
+    assert manager.get('/api/status').json['can_manage_accounts']
+    catalog = manager.get('/api/accounts').json
+    assert not catalog['is_owner'] and catalog['accounts'] == []
+    assert catalog['available_permissions'] == {'knowledge_base': ['view', 'edit']}
+    assert manager.get('/api/account-audit').status_code == 403
+    child = manager.post('/api/accounts', json={'username': 'direct'}, headers=ORIGIN).json
+    other.post('/api/accounts', json={'username': 'elsewhere'}, headers=ORIGIN)
+    path = '/api/accounts/' + str(child['user_id'])
+    assert manager.get(path).json['account']['permissions'] == []
+    assert not accounts.get(path).json['account']['can_delegate']
+    rows = {item['username']: item for item in accounts.get('/api/accounts').json['accounts']}
+    assert set(rows) == {'admin', 'lead', 'other-lead', 'direct', 'elsewhere'}
+    assert rows['direct']['created_by'] == 'lead' and rows['elsewhere']['created_by'] == 'other-lead'
+    assert [item['username'] for item in manager.get('/api/accounts').json['accounts']] == ['direct']
+    assert [item['username'] for item in other.get('/api/accounts').json['accounts']] == ['elsewhere']
+    for name in ('admin', 'lead', 'other-lead', 'elsewhere'):
+        target = '/api/accounts/' + str(rows[name]['id'])
+        assert manager.get(target).status_code == 403
+        assert manager.patch(target, json={'active': False}, headers=ORIGIN).status_code == 403
+        assert manager.patch(target, json={'permissions': []}, headers=ORIGIN).status_code == 403
+        assert manager.post(target + '/reset-password', headers=ORIGIN).status_code == 403
+        assert manager.delete(target, headers=ORIGIN).status_code == 403
+    for module, action in [('accounts', 'manage'), ('matrix', 'view'), ('knowledge_base', 'delete')]:
+        payload = {'permissions': [{'module': module, 'action': action}]}
+        assert manager.patch(path, json=payload, headers=ORIGIN).status_code == 403
+    assert manager.post(path + '/reset-password', headers=ORIGIN).status_code == 200
+    assert manager.patch(path, json={'active': False}, headers=ORIGIN).status_code == 200
+    assert accounts.patch(path, json={'active': True}, headers=ORIGIN).status_code == 200
+    assert manager.delete(path, headers=ORIGIN).status_code == 200
+    assert manager.get('/api/accounts').json['accounts'] == []
+    assert accounts.delete('/api/accounts/' + str(rows['elsewhere']['id']), headers=ORIGIN).status_code == 200
+    events = accounts.get('/api/account-audit').json['entries']
+    assert any(e['actor'] == 'lead' and e['action'] == 'create' and e['target'] == 'direct' for e in events)
+
+
+def test_child_access_tracks_manager_and_cannot_be_redelegated(accounts):
+    manager, grant = member_client(accounts, 'manager', 'accounts.manage matrix.view matrix.edit')
+    child, assign = member_client(manager, 'direct', 'matrix.view matrix.edit')
+    assert child.get('/api/accounts').status_code == 403
+    assert child.post('/api/accounts', json={'username': 'third'}, headers=ORIGIN).status_code == 403
+    assert not child.get('/api/status').json['can_manage_accounts']
+    rows = {item['username']: item for item in accounts.get('/api/accounts').json['accounts']}
+    path = '/api/accounts/' + str(rows['manager']['id'])
+    child_path = '/api/accounts/' + str(rows['direct']['id'])
+    grant('accounts.manage matrix.view')
+    assert child.get('/api/status').json['permissions'] == [{'module': 'matrix', 'action': 'view'}]
+    assert accounts.get(child_path).json['account']['available_permissions'] == {'matrix': ['view']}
+    grant('matrix.view')
+    assert manager.get('/api/accounts').status_code == 403
+    assert child.get('/api/status').status_code == 401
+    assert next(r for r in accounts.get('/api/accounts').json['accounts'] if r['username'] == 'direct')['suspended']
+    grant('accounts.manage matrix.view')
+    password = accounts.post(child_path + '/reset-password', headers=ORIGIN).json['temporary_password']
+    creds = {'username': 'direct', 'password': password}
+    assert child.post('/login', json=creds, headers=ORIGIN).status_code == 200
+    assert accounts.patch(path, json={'active': False}, headers=ORIGIN).status_code == 200
+    assert accounts.patch(path, json={'active': True}, headers=ORIGIN).status_code == 200
+    assert child.get('/api/status').status_code == 401
+    assert accounts.delete(path, headers=ORIGIN).status_code == 200
+    assert not accounts.get(child_path).json['account']['active']
+    assert child.post('/login', json=creds, headers=ORIGIN).status_code == 401
+
+
+def test_data_settings_sync_and_import_are_independent(accounts, monkeypatch):
+    user, grant = member_client(accounts, 'data-user', 'data_settings.view')
+    steps = []
+    monkeypatch.setattr(server, '_run_matrix_sync', lambda mode: steps.append(mode) or {'success': True})
+    monkeypatch.setattr(server, '_run_sync_kb_links', lambda: steps.append('links') or {'success': True})
+    monkeypatch.setattr(server, '_run_scoring_sync', lambda: steps.append('scoring') or {'success': True})
+    sync, upload = '/api/kb/sync_downstream', '/api/kb/import'
+    for grants in ('data_settings.view', 'data_settings.sync data_settings.import', 'data_settings.view data_settings.sync'):
+        grant(grants)
+        assert user.post(upload, data={'mode': 'append'}, headers=ORIGIN).status_code == 403
+        assert user.post('/api/kb/check_duplicates', headers=ORIGIN).status_code == 403
+        if grants != 'data_settings.view data_settings.sync':
+            assert user.post(sync, headers=ORIGIN).status_code == 403
+    assert steps == []
+    assert user.post(sync, headers=ORIGIN).status_code == 200
+    assert steps == ['merge', 'links', 'scoring']
+    grant('data_settings.view data_settings.import')
+    assert user.post(sync, headers=ORIGIN).status_code == 403
+    for form in ({}, {'mode': 'overwrite'}, {'mode': 'upsert'}, {'mode': 'append', 'delete_missing': 'true'}):
+        assert user.post(upload, data=form, headers=ORIGIN).status_code == 403
+        assert accounts.post(upload, data=form, headers=ORIGIN).status_code == 409
+    for path in ('/api/kb/import/mail/latest', '/api/kb/import/preview', '/api/kb/duplicate-check/index/rebuild'):
+        assert user.post(path, headers=ORIGIN).status_code == 403

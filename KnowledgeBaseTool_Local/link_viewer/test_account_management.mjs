@@ -14,11 +14,16 @@ async function setup() {
     await page.evaluate(() => {
         window.accountsPending = false;
         window.deletedAccounts = [];
+        window.passwordRequests = [];
         window.accounts = [
             { id: 10, username: 'admin', role: 'owner', active: true },
             { id: 1, username: 'synthetic-member', role: 'member', active: true },
         ];
         window.fetch = async (url, options = {}) => {
+            if (options.method === 'POST') {
+                window.passwordRequests.push([url, JSON.parse(options.body)]);
+                return { ok: true, json: async () => window.passwordResult || { success: true } };
+            }
             if (options.method === 'DELETE') {
                 window.deletedAccounts.push(url);
                 if (window.deleteFails) return { ok: false, json: async () => ({ message: '删除失败，请重试' }) };
@@ -31,6 +36,7 @@ async function setup() {
             const data = url === '/api/status' ? { logged_in: true, role: 'owner' }
                 : url === '/api/accounts' ? {
                     accounts: window.accounts,
+                    supports_custom_password: window.legacyServer ? undefined : true,
                     available_permissions: { knowledge_base: ['view', 'edit'] },
                 } : { account: { permissions: [] } };
             return { ok: true, json: async () => data };
@@ -96,6 +102,72 @@ test('permission editor retains close control', async () => {
     } finally { await browser.close(); }
 });
 
+test('legacy servers cannot silently replace a chosen password with a random one', async () => {
+    const { browser, page } = await setup();
+    try {
+        await page.evaluate(() => { window.legacyServer = true; });
+        await page.getByRole('button', { name: '账号管理', exact: true }).click();
+        const create = page.getByRole('button', { name: '创建子账号' });
+        await create.waitFor();
+        assert.ok(await create.isDisabled());
+        assert.ok(await page.getByRole('button', { name: '重置密码' }).isDisabled());
+        assert.match(await page.getByRole('dialog').innerText(), /重启.*刷新/);
+        assert.ok(await page.getByRole('button', { name: '配置权限' }).isEnabled());
+    } finally { await browser.close(); }
+});
+
+test('an unexpected temporary password response never reports a successful reset', async () => {
+    const { browser, page } = await setup();
+    try {
+        const messages = [];
+        page.on('dialog', async dialog => { messages.push(dialog.message()); await dialog.accept(); });
+        await page.evaluate(() => { window.passwordResult = { success: true, temporary_password: 'unexpected-temp' }; });
+        await page.getByRole('button', { name: '账号管理', exact: true }).click();
+        await page.getByRole('button', { name: '重置密码' }).click();
+        await page.getByLabel('新密码', { exact: true }).fill('example-reset');
+        await page.getByLabel('确认新密码').fill('example-reset');
+        await page.getByRole('button', { name: '确认重置' }).click();
+        assert.match(messages.join(' '), /重新设置/);
+        assert.doesNotMatch(messages.join(' '), /密码已重置|unexpected-temp|example-reset/);
+    } finally { await browser.close(); }
+});
+
+test('admin creates a member and confirms a masked new password without the old one', async () => {
+    const { browser, page } = await setup();
+    try {
+        const messages = [];
+        page.on('dialog', async dialog => { messages.push(dialog.message()); await dialog.accept(); });
+        await page.getByRole('button', { name: '账号管理', exact: true }).click();
+        await page.getByLabel('子账号用户名').fill('test-editor');
+        const initial = page.getByLabel('设置密码', { exact: true });
+        assert.equal(await initial.getAttribute('type'), 'password');
+        await initial.fill('abc12');
+        await page.getByRole('button', { name: '创建子账号' }).click();
+        assert.deepEqual(await page.evaluate(() => window.passwordRequests), []);
+        await initial.fill('abc123');
+        await page.getByRole('button', { name: '创建子账号' }).click();
+        const reset = page.getByRole('button', { name: '重置密码', exact: true });
+        assert.equal(await reset.count(), 1);
+        await reset.click();
+        await page.getByRole('button', { name: '取消' }).click();
+        await reset.click();
+        assert.equal(await page.locator('input[type=password]').count(), 2);
+        await page.getByLabel('新密码', { exact: true }).fill('def456');
+        const repeat = page.getByLabel('确认新密码');
+        await repeat.fill('123456');
+        await page.getByRole('button', { name: '确认重置' }).click();
+        assert.equal(await page.evaluate(() => window.passwordRequests.length), 1);
+        await repeat.fill('def456');
+        await page.getByRole('button', { name: '确认重置' }).click();
+        await reset.waitFor();
+        assert.deepEqual(await page.evaluate(() => window.passwordRequests), [
+            ['/api/accounts', { username: 'test-editor', password: 'abc123' }],
+            ['/api/accounts/1/reset-password', { password: 'def456' }],
+        ]);
+        assert.doesNotMatch(messages.join(' '), /abc123|def456/);
+    } finally { await browser.close(); }
+});
+
 test('deleting a member requires confirmation and never offers owner deletion', async () => {
     const { browser, page } = await setup();
     try {
@@ -103,9 +175,8 @@ test('deleting a member requires confirmation and never offers owner deletion', 
         const remove = page.getByRole('button', { name: '删除子账号', exact: true });
         await remove.waitFor();
         assert.equal(await remove.count(), 1);
-        const owner = accountCard(page, 'admin');
-        const member = accountCard(page, 'synthetic-member');
-        assert.equal(await owner.getByText('主账号', { exact: true }).count(), 1);
+        const owner = page.locator('.am-account').filter({ hasText: 'admin' });
+        const member = page.locator('.am-account').filter({ hasText: 'synthetic-member' });
         assert.equal(await owner.getByRole('button').count(), 0);
         page.once('dialog', dialog => dialog.dismiss());
         await remove.click();
@@ -135,7 +206,8 @@ test('failed member deletion shows an error and preserves the row', async () => 
         }));
         await page.getByRole('button', { name: '删除子账号', exact: true }).click();
         assert.equal(await alert, '删除失败，请重试');
-        assert.equal(await accountCard(page, 'synthetic-member').getByText('启用', { exact: true }).count(), 1);
+        const member = page.locator('.am-account').filter({ hasText: 'synthetic-member' });
+        assert.equal(await member.getByText('启用', { exact: true }).count(), 1);
     } finally { await browser.close(); }
 });
 

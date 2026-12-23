@@ -834,6 +834,18 @@ function renderNewProductReleaseWorkspace(data) {
   const readOnly = Boolean(state.read_only || !enabled);
   const list = document.getElementById('newProductReleaseWorkspaceList');
   const pendingChain = state.pending_requests || [];
+  const retryButton = document.getElementById('newProductReleaseRetryOutboxBtn');
+  if (retryButton && Array.isArray(state.outbox)) {
+    const batches = [...new Set(state.outbox.filter(row => ['failed','pending'].includes(row.status)).map(row => row.batch_id).filter(Boolean))];
+    document.getElementById('releaseRetryBatch')?.remove();
+    if (batches.length) {
+      const select = document.createElement('select');
+      select.id = 'releaseRetryBatch';
+      select.setAttribute('aria-label', '待重试发布批次');
+      batches.forEach(id => select.add(new Option(id, id)));
+      retryButton.before(select);
+    }
+  }
   const pendingModels = Array.isArray(state.pending_models) ? state.pending_models : [];
   const tabState = document.getElementById('newProductReleaseTabState');
   const readOnlyLabel = document.getElementById('newProductReleaseReadOnly');
@@ -1057,9 +1069,15 @@ function renderPendingModificationRecords() {
         <td class="pending-modification-change-cell">${renderPendingModificationChange(record)}</td>
         <td>${escapeHtml(record.created_by || record.modifier || '-')}</td>
         <td>${escapeHtml(record.created_at ? new Date(record.created_at).toLocaleString() : '-')}</td>
-        <td><span class="mod-source-pill">待上线</span></td>
+        <td><span class="mod-source-pill">待上线</span>
+          ${record.pending_id && record.status === 'pending_release' && typeof accountCan === 'function' && accountCan('pending_records.replace')
+            ? '<button type="button" class="action-btn btn-sm" data-replace-pending>替换内容</button>' : ''}</td>
       </tr>`;
     }).join('');
+    Array.from(body.rows || []).forEach((tr, index) => {
+      const button = tr.querySelector('[data-replace-pending]');
+      if (button) button.onclick = () => editPendingContent(pageRecords[index]);
+    });
   }
 
   if (pageInfo) {
@@ -1069,6 +1087,42 @@ function renderPendingModificationRecords() {
   }
   if (previous) previous.disabled = pendingModificationState.loading || Boolean(pendingModificationState.error) || pendingModificationState.page <= 1;
   if (next) next.disabled = pendingModificationState.loading || Boolean(pendingModificationState.error) || pendingModificationState.page >= pageCount || !filtered.length;
+}
+
+function editPendingContent(record) {
+  const snapshot = record.pending_snapshot || record.after || {};
+  const dialog = document.createElement('dialog');
+  dialog.style.cssText = 'width:min(570px,90vw);border:0;border-radius:16px;padding:24px';
+  dialog.innerHTML = '<form style="display:grid;gap:12px"><strong></strong>' +
+    '<label>问题<textarea name="question" required rows="3" style="width:100%"></textarea></label>' +
+    '<label>答案<textarea name="answer" required rows="9" style="width:100%"></textarea></label>' +
+    '<label><input required type="checkbox"> 已确认共享知识的影响范围。替换保留型号绑定，仍需另行发布。</label>' +
+    '<div role="alert"></div><div><button type="button" class="action-btn">取消</button> ' +
+    '<button type="submit" class="primary-btn">确认替换</button></div></form>';
+  const form = dialog.querySelector('form');
+  form.querySelector('strong').textContent = '替换待上线内容 · ' + (record.kb_id || record.pending_id) + ' · ' + (record.target_model || '');
+  form.elements.question.value = snapshot.question || '';
+  form.elements.answer.value = snapshot.answer || '';
+  form.querySelector('button').onclick = () => dialog.close();
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const save = form.querySelector('[type=submit]');
+    save.disabled = true;
+    try {
+      const result = await api('/pending-changes/' + encodeURIComponent(record.pending_id) + '/replace', 'POST', {
+        snapshot: {question: form.elements.question.value.trim(), answer: form.elements.answer.value.trim()}, public_kb_confirmed: true
+      });
+      if (!result.ok) throw new Error(result.message || result.block_reason || '请刷新后重试');
+      dialog.close();
+      await loadPendingModificationRecords();
+    } catch (error) {
+      form.querySelector('[role=alert]').textContent = error.message;
+      save.disabled = false;
+    }
+  };
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function filterPendingModificationRecords() {
@@ -1263,9 +1317,10 @@ async function reapplyNewProductRelease() {
 }
 
 async function retryNewProductReleaseOutbox() {
-  const batchId = window.newProductReleaseContext.batchId || '';
+  const batchId = document.getElementById('releaseRetryBatch')?.value || window.newProductReleaseContext.batchId;
+  if (!batchId) return showToast('暂无待重试的发布批次', 'warning');
   try {
-    const result = await api(NEW_PRODUCT_RELEASE_ENDPOINTS.outboxRetry.replace('/api', ''), 'POST', { batch_id: batchId || 'BATCH-UNKNOWN' });
+    const result = await api(NEW_PRODUCT_RELEASE_ENDPOINTS.outboxRetry.replace('/api', ''), 'POST', { batch_id: batchId });
     if (!result || result.ok === false) {
       const reason = result && (result.block_reason || result.message) ? result.block_reason || result.message : 'Outbox 重试失败';
       setNewProductReleaseBlocked(reason, { statusText: 'Outbox 恢复失败' });
@@ -1535,35 +1590,147 @@ let selectedKBRows = new Set();
 const selectedKBVersions = new Map();
 let multiAccountEnabled = false;
 let memberGrants = null;
-const accountTabs = { kbView: 'knowledge_base.view', matrixView: 'matrix.view',
-    newProductEntryView: 'new_product_entry.view', modificationsView: 'modification_records.view' };
+let accountTabs = {};
 function accountCan(key) {
     return !memberGrants || (memberGrants.has(key) && memberGrants.has(key.split('.')[0] + '.view'));
 }
 function initializeAccountControls(status) {
+    if (status.role) {
+        const panel = document.getElementById('importKBPanel');
+        panel?.querySelectorAll('input[name="importMode"]').forEach(input => {
+            if (input.value === 'append') input.checked = true;
+            else input.closest('label')?.remove();
+        });
+        const deletion = panel?.querySelector('#deleteMissingIds')?.closest('label');
+        deletion?.nextElementSibling?.remove();
+        deletion?.remove();
+        const intro = document.querySelector('#dataSettingsView .data-setting-card-primary p');
+        if (intro) intro.textContent = '从 Excel / CSV 批量新增知识。每行需填写 ID，已存在的 ID 自动跳过。';
+    }
     if (status.role === 'member') {
+        accountTabs = status.account_tabs || { kbView: 'knowledge_base.view', matrixView: 'matrix.view',
+            newProductEntryView: 'new_product_entry.view', modificationsView: 'modification_records.view' };
         memberGrants = new Set(status.permissions.map(p => p.module + '.' + p.action));
         const denied = {
-            'owner': '[onclick="showRevisionModal()"], #kbCompareSelectedBtn, [onclick="openMatrixSubmitLogsModal()"], #newProductReleaseRetryOutboxBtn, #newProductReleaseReconcileBtn, [onclick="openManual()"], .matrix-more-menu-wrap',
+            'owner': [
+                '[onclick="openManual()"]', '#productManagerReleaseTab', '[data-cm="apply"]', '[data-cm="initialize"]',
+                '[data-cm="preview"]', '[onclick="openApiConfigModal()"]', '[onclick="openOpsLibraryModal()"]',
+                '[onclick^="qcOpenTaskEditor"]', '#pullLatestMailBtn', '#kbImportSyncAction',
+                '.data-setting-card-embedding', '.data-setting-card:has([onclick="openAiConfigModal()"])'
+            ].join(', '),
+            'knowledge_base.complete': '[onclick="showRevisionModal()"]',
+            'matrix.logs': '[onclick="openMatrixSubmitLogsModal()"]',
+            'matrix.sync': '.matrix-more-menu-danger',
+            'new_product_entry.view': '.matrix-more-menu [onclick*="newProductEntryView"]',
+            'new_product_entry.retry': '#newProductReleaseRetryOutboxBtn, #releaseRetryBatch',
+            'new_product_entry.reconcile': '#newProductReleaseReconcileBtn',
+            'product_catalog.create': '#showAddCategoryBtn, #addModelContainer',
+            'product_catalog.delete': '#deleteCategoryBtn, .pm-model-delete',
+            'product_catalog.save': '#productCatalogCleanupBtn',
+            'media.sync': '#syncKBPreviewBtn',
+            'smart_mapping.submit': '#smSubmitBtn',
+            'smart_mapping.archive': '#smArchiveBtn',
+            'duplicate_check.incremental': '#kdIndexSyncBtn',
+            'duplicate_check.rebuild': '#kdIndexRebuildBtn',
+            'duplicate_check.retry': '#kdIndexRetryBtn',
+            'kb_compare.commit': '[onclick^="submitKBCompareMergeDraft"]',
+            'knowledge_graph.expire': '[onclick^="expireStaleKnowledgeGraphCandidates"]',
+            'scoring.sync': '#syncScoringBtn',
+            'scoring.clear': '[onclick="clearScoringCache()"]',
+            'scoring.criteria': '[onclick="openScoringCriteriaModal()"]',
+            'activity_archive.archive': '.activity-archive-summary',
+            'activity_archive.restore': '[onclick^="restoreActivityArchive"]',
+            'activity_archive.retry': '[onclick^="retryActivityArchive"]',
+            'knowledge_base.view': '.activity-archive-summary, .data-settings-hero-actions, button[onclick^="openParameterCheckKnowledge"]:not(.parameter-check-wiki-link), .sm-otherinfo-btn',
+            'matrix.view': '[onclick^="openParameterCheckMatrix"]',
+            'product_catalog.mappings': '[onclick^="addMappingCategory"], [onclick^="openModelMappingImportModal"], [onclick^="saveModelMappings"], [onclick^="sortMappingCategories"], .mm-action-delete, .mm-action-move, .mm-model-delete, .mm-add-model-btn',
+            'product_catalog.export': '[onclick^="exportProductCatalog"], [onclick^="exportModelMappings"]',
+            'media.view': '[onclick^="openKBImageLinkPicker"]',
+            'media.edit': '#openLinkImportModalBtn, .tag-editor .rm-tag, .tag-editor .add-tag-row, #linkTagManagerDialog td .kb-tag-manage-link, [data-cm="batch"], [data-cm="save-models"], .cm-confirm-footer',
+            'media.delete': '#batchDeleteBtn, #duplicateUrlDedupBtn, .link-delete-btn, #linkTagManagerDialog .kb-tag-manager-delete',
+            'media.export': '#exportData, [data-cm="executions"]',
+            'smart_mapping.run': '#smCompareBtn, #smExcelDropzone, [onclick^="smChooseCompare"], [onclick^="smUploadAndParse"], [onclick^="smOpenSearchModal"], [onclick^="smDoManualSearch"]',
+            'smart_mapping.export': '[onclick^="smDownloadCompareTemplate"], #smExportBtn',
+            'duplicate_check.run': '#kdStartBtn, #kdRetryBtn, #kdExpandBtn, #kdCancelBtn',
+            'duplicate_check.review': '#kdDecision, #kdDecisionNote, [onclick^="kdSaveDecision"]',
+            'duplicate_check.export': '#kdExportBtn',
+            'kb_compare.view': '#kbCompareSelectedBtn, #kdCompareBtn',
+            'kb_compare.ai_merge': '[onclick^="generateKBCompareMergeDraft"]',
+            'knowledge_graph.edit': '[onclick^="saveKnowledgeGraphTopicAssignment"], [onclick^="createKnowledgeGraphCatalogCandidateBatch"], [onclick^="rollbackKnowledgeGraphCatalogCandidateBatch"], #knowledgeGraphCandidateToggle, [onclick^="generateKnowledgeGraphCandidate"], [onclick^="toggleKnowledgeGraphRevisionPanel"], [onclick^="submitKnowledgeGraphRevision"]',
+            'knowledge_graph.review': '[onclick^="saveKnowledgeGraphReview"]',
+            'parameter_check.view': '#newProductEntryView [onclick*="parameterCheckView"]',
+            'parameter_check.run': '#parameterCheckRunCurrentBtn, #parameterCheckAiFeatureScanBtn',
+            'parameter_check.review': '.parameter-check-review-actions, .parameter-check-review-reason',
+            'scoring.run': '#batchScoreBtn, #evaluateAllBtn, #pauseScoringBtn, #resumeScoringBtn',
+            'scoring.export': '[onclick^="exportScores"]',
+            'governance.import': '[onclick^="openGovImportModal"], [onclick^="downloadGovernanceTemplate"]',
+            'governance.delete': '[onclick^="deleteGovernanceData"], #btnDeleteSelectedGov',
+            'governance.export': '#govExportBtn',
+            'archives.export': '[onclick^="exportArchive"]',
+            'archives.delete': '.archive-delete-btn',
+            'quality_control.edit': '[onclick^="qcBatchTask"], [onclick^="qcPatchTask"]',
+            'quality_control.manage': '[onclick^="qcOpenPoolWizard"], [onclick^="qcScan"], [onclick^="qcAggregate"], [onclick^="qcActivatePool"]',
+            'quality_control.import': '#qcImportFile, [onclick^="qcImportExternalFile"]',
+            'quality_control.delete': '[onclick^="qcDeletePool"]',
+            'quality_control.export': '[onclick^="qcExportTasks"]',
+            'data_settings.view': '[onclick="openKbTagManager()"]',
+            'data_settings.import': '[onclick="openDataSettingsImport()"], #importKBPanel',
+            'data_settings.sync': '#syncDownstreamBtn, #syncDownstreamStatus',
+            'data_settings.index': '#syncDuplicateIndexBtn, #syncDuplicateIndexStatus',
+            'data_settings.edit': '#kbTagManagerDialog td .kb-tag-manage-link',
+            'data_settings.delete': '#kbTagManagerDialog .kb-tag-manager-delete',
             'knowledge_base.create': '[onclick="openKBEditModal()"]',
-            'knowledge_base.edit': '#kbBatchEditBtn, [data-kb-action="edit-id"], [onclick^="editCloneReviewCandidate"]',
-            'knowledge_base.delete': '#kbDeleteSelectedBtn',
+            'knowledge_base.edit': '[onclick^="submitKBCompareMergeDraft"], .knowledge-graph-governance-actions, [onclick^="openKBCompareDraftEditor"], #kbBatchEditBtn, [data-kb-action="edit-id"], [onclick^="editCloneReviewCandidate"]',
+            'knowledge_base.delete': '#kbDeleteSelectedBtn, [onclick^="deleteKBCompareRow"]',
             'knowledge_base.export': '[onclick="openExportModal()"]',
             'matrix.edit': '[onclick^="bulkSetMatrixConfig"]',
             'matrix.review': '#matrixSubmitChangesBtn, #matrixSubmitAllChangesBtn, [onclick="submitNewProductEntryMatrixChanges()"]',
             'matrix.export': '[onclick="exportMatrix()"], #cloneReviewExportButton',
-            'modification_records.manage': '#modArchiveBtn',
+            'modification_records.manage': '#modArchiveBtn, label:has(#archiveBatchName), [onclick^="createArchiveBatch"]',
             'modification_records.delete': '[onclick="deleteSelectedModifications()"]',
             'modification_records.export': '[onclick="smartMergeExportModifications()"], [onclick="exportRawModifications()"]',
             'new_product_entry.edit': '[onclick="openCopyConfigModal()"], #copyConfigSubmitButton, #cloneReviewDeleteButton, .new-product-entry-batch-delete',
             'new_product_entry.review': '#cloneReviewExportButton, #cloneReviewResumeButton, #cloneReviewReparseButton, #cloneReviewApplyButton, #cloneReviewCompleteButton, [onclick^="saveCloneReviewDecision"], [onclick^="associateCloneReviewCandidate"], [onclick^="refreshCurrentCloneReviewItem"], [onclick^="verifyCloneReviewManualCandidate"], [onclick="submitNewProductEntryMatrixChanges()"]',
             'new_product_entry.publish': '#newProductReleasePublishBtn, #newProductReleaseCancelBtn, #newProductReleaseReapplyBtn, #newProductReleasePublicKbConfirm'
         };
+        document.querySelector('[name="matrixSyncMode"][value="reset"]')?.closest('label')?.remove();
+        document.querySelector('#newModelReleaseStatus option[value="released"]')?.remove();
+        if (!accountCan('data_settings.index') && !['incremental','rebuild','retry'].some(key => accountCan('duplicate_check.' + key))) denied.owner += ', #kdIndexCancelBtn';
+        if (!accountCan('matrix.sync') && !accountCan('new_product_entry.view')) denied.owner += ', .matrix-more-menu-wrap';
+        else if (!accountCan('matrix.sync')) denied['matrix.sync'] += ', .matrix-more-menu-divider';
+        if (!accountCan('product_catalog.create') || !accountCan('product_catalog.save')) denied['product_catalog.create'] += ', #showAddCategoryBtn, #addModelContainer';
+        if (!accountCan('product_catalog.delete') || !accountCan('product_catalog.save')) denied['product_catalog.delete'] += ', #deleteCategoryBtn, .pm-model-delete';
+        if (!accountCan('knowledge_base.create') && !accountCan('knowledge_base.edit')) denied.owner += ', #smSubmitBtn';
+        const sync = accountCan('data_settings.sync'), index = accountCan('data_settings.index');
+        const settings = document.querySelector('#dataSettingsView .data-settings-desc');
+        if (settings) settings.textContent = ['下载模板', '管理标签', '调整显示列',
+            accountCan('data_settings.import') && '批量新增知识', sync && '同步下游', index && '增量同步索引'].filter(Boolean).join('、') + '。';
+        const syncCard = document.getElementById('syncDownstreamBtn')?.closest('.data-setting-card');
+        if (!sync && !index) denied.owner += ', .data-setting-card:has(#syncDownstreamBtn)';
+        else if (syncCard && !index) {
+            syncCard.querySelector('p').textContent = '将当前 V1 同步到机型矩阵、多媒体预览和评分表。';
+            syncCard.querySelector('.data-setting-tags span:last-child')?.remove();
+        } else if (syncCard && !sync) {
+            syncCard.querySelector('h4').textContent = '知识查重索引';
+            syncCard.querySelector('p').textContent = '同步 V1 中新增或已修改的知识到查重索引。';
+            syncCard.querySelectorAll('.data-setting-tags span:not(:last-child)').forEach(el => el.remove());
+        }
+        const template = document.querySelector('#dataSettingsView .data-setting-card-primary');
+        if (template && !accountCan('data_settings.import')) {
+            template.querySelector('h4').textContent = '知识库模板';
+            template.querySelector('p').textContent = '下载带示例的 Excel 模板，核对知识库字段格式。';
+            template.querySelector('.data-setting-tags').hidden = true;
+        }
         const style = document.createElement('style');
         style.textContent = Object.entries(denied).filter(([key]) => !accountCan(key))
             .map(([,selector]) => selector + ' { display: none !important; }').join(' ');
         if (!accountCan('matrix.edit')) style.textContent += '.matrix-config-cell { pointer-events:none; cursor:default; }';
         document.head.appendChild(style);
+        // Linked saves from a duplicate task still require the maintenance workflow.
+        document.querySelectorAll('#kdDecision option').forEach(option => {
+            if (['create_new', 'update_existing'].includes(option.value) ||
+                (option.value === 'compare_merge' && !accountCan('kb_compare.view'))) option.remove();
+        });
         const section = document.querySelector('#newProductEntryView .new-product-entry-section');
         const release = document.getElementById('newProductReleaseView');
         if (section && release && accountCan('new_product_entry.view')) section.appendChild(release);
@@ -3207,7 +3374,7 @@ function focusWorkbenchNavGroup(key) {
     const group = document.querySelector(`.workbench-nav-group[data-nav-group="${key}"]`);
     if (!group) return;
     toggleWorkbenchNavGroup(key, false);
-    const firstButton = group.querySelector('.workbench-nav-btn');
+    const firstButton = group.querySelector('.workbench-nav-btn:not([hidden])');
     if (firstButton) firstButton.click();
 }
 
@@ -3224,11 +3391,14 @@ function filterWorkbenchNav(query) {
         let visible = 0;
         group.querySelectorAll('.workbench-nav-btn').forEach(button => {
             const label = String(button.dataset.navLabel || button.textContent || '').toLocaleLowerCase();
-            const matches = !value || label.includes(value);
+            const allowed = !memberGrants || accountCan(accountTabs[button.id.replace(/^tab-/, '')]);
+            const matches = allowed && (!value || label.includes(value));
             button.hidden = !matches;
             if (matches) visible += 1;
         });
-        group.hidden = !!value && visible === 0;
+        group.hidden = visible === 0;
+        const count = group.querySelector('.workbench-nav-group-count');
+        if (count) count.textContent = String(visible);
         if (value && visible > 0) toggleWorkbenchNavGroup(group.dataset.navGroup, false);
     });
 }
@@ -5403,6 +5573,7 @@ async function submitParameterCheckCandidateReview(claimId, decision) {
 }
 
 function openParameterCheckKnowledge(wikiId) {
+    if (!accountCan('knowledge_base.view')) return showToast('请联系主账号开通知识库查看权限', 'warning');
     const targetId = String(wikiId || '').trim();
     if (!targetId) return;
     const search = document.getElementById('idSearch');
@@ -5449,6 +5620,10 @@ function updateDataSettingsState() {
         const grid = view.querySelector('.data-settings-grid');
         if (section && grid) section.insertBefore(panel, grid);
         else if (section) section.appendChild(panel);
+    }
+    if (memberGrants) {
+        if (accountCan('data_settings.index')) kdRefreshIndexStatus('knowledge_base_v1');
+        return;
     }
     if (typeof smLoadEmbeddingConfig === 'function') smLoadEmbeddingConfig();
     if (typeof kdRefreshIndexStatus === 'function') kdRefreshIndexStatus('knowledge_base_v1');
@@ -5571,6 +5746,7 @@ let smEmbeddingConfig = {
 
 function smGetCompareCacheKeys() {
     const u = String(currentUser || '').trim();
+    if (multiAccountEnabled) return u ? [`sm_compare_cache_v2:account:${u}`] : [];
     const keys = [];
     if (u) keys.push(`sm_compare_cache_v1:${u}`);
     keys.push('sm_compare_cache_v1:last');
@@ -5932,6 +6108,9 @@ function smCollectEmbeddingConfig() {
 }
 
 async function smLoadEmbeddingConfig() {
+    // Embedding endpoints expose integration settings and key-presence metadata.
+    // Members can use smart mapping, but only the owner/admin may inspect config.
+    if (memberGrants) return;
     try {
         const res = await api('/smart_mapping/embedding/config');
         if (!res || !res.success) throw new Error(res?.message || 'Embedding 配置加载失败');
@@ -6125,7 +6304,7 @@ async function smConfirmArchiveModal() {
             smScheduleSaveCompareCache();
             if (typeof showToast === 'function') showToast(`归档成功：${res.record_count || 0} 条`, 'success');
             else alert(`归档成功：${res.record_count || 0} 条`);
-            switchTab('archiveView');
+            if (accountCan('archives.view')) switchTab('archiveView');
         } else {
             if (typeof showToast === 'function') showToast(res && res.message ? res.message : '归档失败', 'error');
             else alert(res && res.message ? res.message : '归档失败');
@@ -7578,6 +7757,7 @@ async function smPickManualMatch(resultIndex) {
     row.manual_kb_id = kbId;
     row.match = row.match || {};
     row.match.kb_id = kbId;
+    row.match.content_version = pick.content_version;
     row.match.kb_question = kbQ;
     row.match.kb_answer = kbA;
     row.match.kb_models = kbM;
@@ -7682,15 +7862,16 @@ async function smSubmitChanges() {
         if (!res || !res.success) throw new Error(res && res.message ? res.message : '提交失败');
         const ok = Number(res.success_count || 0);
         const fail = Number(res.failed_count || 0);
-        smLastOperationId = res.operation_id || null;
-        alert(`提交完成：成功 ${ok} 条，失败 ${fail} 条`);
-        smWorkbenchRows.forEach(r => {
-            if (r && r.decision === 'submit') r.decision = 'pending';
+        if (ok) smLastOperationId = res.operation_id || null;
+        const failed = new Set((res.failures || []).map(item => item.index));
+        alert('提交完成，成功 ' + ok + ' 条，失败 ' + fail + ' 条。' + (res.failures?.[0]?.message || ''));
+        toSubmit.forEach((item, i) => {
+            if (!failed.has(i)) smWorkbenchRows[item._idx].decision = 'pending';
         });
         smUpdateReadyState();
         smRenderWorkbench();
         smScheduleSaveCompareCache();
-        if (typeof loadModifications === 'function') loadModifications(1);
+        if (accountCan('modification_records.view') && typeof loadModifications === 'function') loadModifications(1);
     } catch (e) {
         alert('提交失败: ' + e.message);
     } finally {
@@ -8680,6 +8861,7 @@ function renderLinkRow(item) {
   const tdAction = document.createElement('td');
   const delBtn = document.createElement('button');
   delBtn.className = 'action-btn';
+  delBtn.classList.add('link-delete-btn');
   delBtn.textContent = '删除';
   delBtn.addEventListener('click', () => {
     if (confirm('确定删除?')) deleteLink(item.id);
@@ -11835,6 +12017,7 @@ function updateModSummary() {
     const question = document.getElementById('modSearchQuestion')?.value.trim();
     const product = document.getElementById('modSearchProduct')?.value.trim();
     const answer = document.getElementById('modSearchAnswer')?.value.trim();
+    const modifier = document.getElementById('modSearchModifier')?.value.trim();
     const source = document.getElementById('modSourceSelect')?.value.trim();
     const operation = document.getElementById('modOpSelect')?.value.trim();
     const startTime = document.getElementById('modStartTime')?.value.trim();
@@ -11844,6 +12027,7 @@ function updateModSummary() {
     if (question) activeFilters.push('问题检索');
     if (product) activeFilters.push(`产品=${product}`);
     if (answer) activeFilters.push('答案检索');
+    if (modifier) activeFilters.push('操作人=' + modifier);
     if (source) activeFilters.push(`来源=${source}`);
     if (operation) activeFilters.push(`操作=${operation}`);
     if (startTime || endTime) activeFilters.push('时间范围');
@@ -12426,33 +12610,17 @@ window.setModAutoRefreshEnabled = setModAutoRefreshEnabled;
 async function loadModifications(page = 1) {
     const requestId = ++modLoadRequestId;
     const tbody = document.getElementById('modTableBody');
-    if (tbody) tbody.innerHTML = '<tr><td colspan="20" class="empty-message">加载中...</td></tr>';
+    if (tbody) tbody.innerHTML = '<tr><td colspan="21" class="empty-message">加载中...</td></tr>';
 
     // 仅重复编号模式先加载候选记录，再筛选重复项并分页。
     const dupOnly = !!document.getElementById('modDupOnlyToggle')?.checked;
     const effectivePage = dupOnly ? 1 : page;
     const effectivePageSize = dupOnly ? 10000 : modPageSize;
 
-    const kbId = document.getElementById('modSearchId')?.value || '';
-    const product = document.getElementById('modSearchProduct')?.value || '';
-    const question = document.getElementById('modSearchQuestion')?.value || '';
-    const answer = document.getElementById('modSearchAnswer')?.value || '';
-    const sourceModule = document.getElementById('modSourceSelect')?.value || '';
-    const operation = document.getElementById('modOpSelect')?.value || '';
-    const startTime = document.getElementById('modStartTime')?.value || '';
-    const endTime = document.getElementById('modEndTime')?.value || '';
-
     const params = new URLSearchParams({
         page: effectivePage,
         pageSize: effectivePageSize,
-        kb_id: kbId,
-        product: product,
-        question: question,
-        answer: answer,
-        source_module: sourceModule,
-        operation: operation,
-        start_time: startTime,
-        end_time: endTime,
+        ..._buildModFilterParams(),
         sort_by: modSortBy || '',
         sort_dir: modSortDir || ''
     });
@@ -12471,12 +12639,12 @@ async function loadModifications(page = 1) {
             updateModPagination();
             updateModSummary();
         } else {
-             if (tbody) tbody.innerHTML = `<tr><td colspan="20" class="error-message">${res.message}</td></tr>`;
+             if (tbody) tbody.innerHTML = `<tr><td colspan="21" class="error-message">${res.message}</td></tr>`;
              updateModSummary();
         }
     } catch (e) {
         if (requestId !== modLoadRequestId) return;
-        if (tbody) tbody.innerHTML = `<tr><td colspan="20" class="error-message">加载失败: ${e.message}</td></tr>`;
+        if (tbody) tbody.innerHTML = `<tr><td colspan="21" class="error-message">加载失败: ${e.message}</td></tr>`;
         updateModSummary();
     }
 }
@@ -12601,7 +12769,7 @@ function renderModificationsTable() {
 
     if (rows.length === 0) {
         renderedModifications = [];
-        tbody.innerHTML = '<tr><td colspan="20" class="empty-message">暂无数据</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="21" class="empty-message">暂无数据</td></tr>';
         updateModSelectAllCheckbox();
         return;
     }
@@ -12646,6 +12814,11 @@ function renderModificationsTable() {
         tdWikiId.style.userSelect = 'text';
         tdWikiId.style.cursor = 'text';
         tr.appendChild(tdWikiId);
+
+        const tdModifier = document.createElement('td');
+        tdModifier.textContent = String(item.modifier || '').trim() || '未记录';
+        tdModifier.title = tdModifier.textContent;
+        tr.appendChild(tdModifier);
 
         const tdQuestion = document.createElement('td');
         const qText = getModLatestField(item, 'question') || '';
@@ -12984,7 +13157,7 @@ function _openModDetailsByItem(item) {
     const associationSummary = getModAssociationSummary(item);
     const timeText = item.modification_time ? new Date(item.modification_time).toLocaleString() : '-';
     const modelLabel = associationSummary ? '本次关联型号' : '型号';
-    metaEl.textContent = `问题编号: ${wikiId} ｜ ${modelLabel}: ${modelId} ｜ 来源: ${source} ｜ 修改时间: ${timeText}`;
+    metaEl.textContent = `问题编号: ${wikiId} ｜ ${modelLabel}: ${modelId} ｜ 来源: ${source} ｜ 操作人: ${String(item.modifier || '').trim() || '未记录'} ｜ 修改时间: ${timeText}`;
 
     const rawChangedFields = item.changed_fields || item.changedFields || [];
     const beforeObj = item.before || {};
@@ -13116,6 +13289,7 @@ function resetModificationsFilter() {
     document.getElementById('modSearchProduct').value = '';
     document.getElementById('modSearchQuestion').value = '';
     document.getElementById('modSearchAnswer').value = '';
+    document.getElementById('modSearchModifier').value = '';
     const s = document.getElementById('modSourceSelect');
     if (s) s.value = '';
     const op = document.getElementById('modOpSelect');
@@ -13136,11 +13310,12 @@ function _buildModFilterParams() {
     const product = document.getElementById('modSearchProduct')?.value || '';
     const question = document.getElementById('modSearchQuestion')?.value || '';
     const answer = document.getElementById('modSearchAnswer')?.value || '';
+    const modifier = document.getElementById('modSearchModifier')?.value.trim() || '';
     const sourceModule = document.getElementById('modSourceSelect')?.value || '';
     const operation = document.getElementById('modOpSelect')?.value || '';
     const startTime = document.getElementById('modStartTime')?.value || '';
     const endTime = document.getElementById('modEndTime')?.value || '';
-    return { kb_id: kbId, product, question, answer, source_module: sourceModule, operation, start_time: startTime, end_time: endTime };
+    return { kb_id: kbId, product, question, answer, modifier, source_module: sourceModule, operation, start_time: startTime, end_time: endTime };
 }
 
 async function copyModRow(index) {
@@ -13165,6 +13340,7 @@ async function copyModRow(index) {
         link_url: getModLatestField(item, 'link_url') ?? null,
         urls: getModLatestUrlsList(item),
         source_module: item.source_module || item.source || '',
+        modifier: item.modifier || '',
         modify_time: item.modify_time || item.modification_time || '',
         before: item.before ?? null,
         after: item.after ?? null
@@ -16935,7 +17111,7 @@ async function fetchKBCompareRows(table, ids) {
             sortBy: 'question_wiki_id',
             sortDir: 'asc'
         });
-        const res = await api(`/kb/data?${params.toString()}`);
+        const res = await api('/kb/compare/rows?' + params.toString());
         if (res && res.error) throw new Error(res.error);
         if (res && res.success && Array.isArray(res.data)) all.push(...res.data);
         else if (Array.isArray(res)) all.push(...res);
@@ -17264,6 +17440,10 @@ async function submitKBCompareMergeDraft() {
     const selection = getKBCompareDraftSelection(draft);
     const selectedChangedFields = selection.fields.filter(field => field.changed);
     const selectedDeleteIds = selection.deleteIds;
+    if (selectedDeleteIds.length && typeof accountCan === 'function' && !accountCan('knowledge_base.delete')) {
+        showToast('提交删除建议需要知识库删除权限，请取消勾选删除项。', 'warning');
+        return;
+    }
     if (!selectedChangedFields.length && !selectedDeleteIds.length) {
         if (typeof showToast === 'function') showToast('请先勾选要提交的字段变更或删除建议', 'warning');
         return;
@@ -17313,7 +17493,7 @@ async function submitKBCompareMergeDraft() {
         const deleteCount = Number(saveRes.delete_count || 0);
 
         clearKBCache();
-        if (typeof loadModifications === 'function') loadModifications(1);
+        if ((typeof accountCan !== 'function' || accountCan('modification_records.view')) && typeof loadModifications === 'function') loadModifications(1);
         kbCompareState.submitResult = {
             success: true,
             message: `已写入修改记录：主记录 ${savedWikiId} ${Number(saveRes.edit_count || 0) ? '已保存' : '无内容变化'}，删除建议 ${deleteCount} 条。`
@@ -18222,8 +18402,17 @@ async function importKB() {
     const data = await res.json();
     if (data.success) {
       status.textContent = `✅ 成功导入 ${data.count} 条数据`;
-      renderKbImportSyncAction(data.sync_event, data.sync_event_error);
+      if (!memberGrants && (data.sync_event || data.sync_event_error || !multiAccountEnabled)) {
+        renderKbImportSyncAction(data.sync_event, data.sync_event_error);
+      } else {
+        document.getElementById('kbImportSyncAction')?.replaceChildren();
+      }
       let msg = `导入成功！共插入 ${data.count} 条记录。`;
+      if (multiAccountEnabled) {
+        msg = '新增 ' + data.count + ' 条，跳过已有 ID ' + (data.stats?.skipped || 0) + ' 条。';
+        status.textContent = msg;
+        if (data.sync_event_error) msg += '\n' + data.sync_event_error;
+      }
       if (data.pre_sync_v1_to_t1) {
         msg += `\n\n（全量覆盖前置备份）${data.pre_sync_v1_to_t1}`;
       }
@@ -18235,7 +18424,7 @@ async function importKB() {
         }
       }
       alert(msg);
-      loadKBTable(1);
+      if (accountCan('knowledge_base.view')) loadKBTable(1);
     } else {
       throw new Error(data.message || 'Unknown error');
     }
@@ -18385,6 +18574,7 @@ async function previewCheckDuplicates() {
     const mode = document.querySelector('input[name="importMode"]:checked')?.value || 'upsert';
     const deleteMissing = mode !== 'overwrite' && Boolean(document.getElementById('deleteMissingIds')?.checked);
     if (deleteMissing) formData.append('delete_missing', 'true');
+    if (multiAccountEnabled) formData.append('mode', 'append');
 
     // Add button loading state
     const btn = document.querySelector('button[onclick="previewCheckDuplicates()"]');
@@ -18485,7 +18675,7 @@ async function executeRevisionCompletion() {
     closeRevisionModal();
 
     try {
-        const res = await api('/kb/complete_revision', 'POST');
+        const res = await api('/kb/complete_revision', 'POST', {confirm_complete: true});
         if (res.success) {
             const deletedCount = Number(res.deleted_count || 0);
             alert(deletedCount > 0
@@ -18862,7 +19052,7 @@ async function retryActivityArchive(batchId) {
         const response = await api(`/kb/activity-archives/${encodeURIComponent(batchId)}/retry-archive`, 'POST', {});
         if (!response || !response.success) throw new Error(response?.message || '暂存重试失败');
         clearKBCache();
-        await loadKBTable(1);
+        if (typeof accountCan !== 'function' || accountCan('knowledge_base.view')) await loadKBTable(1);
         await loadActivityArchives();
         showToast(`已完成暂存 ${Number(response.record_count || 0)} 条活动内容`, 'success');
     } catch (error) {
@@ -18906,6 +19096,7 @@ async function confirmActivityArchive() {
             batch_name: batchName,
             ids,
             expected_count: ids.length,
+            expected_versions: selectedKBExpectedVersions(ids),
             confirm_archive: true,
         });
         if (!response || !response.success) throw new Error(response?.message || '活动暂存失败');
@@ -18913,7 +19104,7 @@ async function confirmActivityArchive() {
         selectedKBRows.clear();
         selectedKBVersions.clear();
         clearKBCache();
-        await loadKBTable(1);
+        if (typeof accountCan !== 'function' || accountCan('knowledge_base.view')) await loadKBTable(1);
         await loadActivityArchives();
         const warnings = Array.isArray(response.warnings) && response.warnings.length ? `；${response.warnings.join('；')}` : '';
         showToast(`已暂存 ${Number(response.record_count || ids.length)} 条活动内容${warnings}`, warnings ? 'warning' : 'success');
@@ -18944,7 +19135,7 @@ async function restoreActivityArchive(batchId) {
         });
         if (!response || !response.success) throw new Error(response?.message || '活动恢复失败');
         clearKBCache();
-        await loadKBTable(1);
+        if (typeof accountCan !== 'function' || accountCan('knowledge_base.view')) await loadKBTable(1);
         await loadActivityArchives();
         const warnings = Array.isArray(response.warnings) && response.warnings.length ? `；${response.warnings.join('；')}` : '';
         showToast(`已恢复 ${Number(response.record_count || 0)} 条活动内容，可继续编辑${warnings}`, warnings ? 'warning' : 'success');
@@ -25210,7 +25401,7 @@ async function confirmSyncMatrix() {
     btn.innerText = "同步中...";
     try {
         const res = await api('/matrix/sync', 'POST', { mode: mode });
-        if (res.error) showToast('同步失败: ' + res.error, 'error');
+        if (res.error || res.success === false) showToast('同步失败: ' + (res.error || res.message), 'error');
         else {
             showToast(`同步成功！新增 ${res.added} 条，更新 ${res.updated} 条，删除 ${res.deleted} 条`, 'success');
             document.getElementById('matrixSyncModal').style.display = 'none';
@@ -25272,23 +25463,6 @@ function showToast(message, type = 'info', duration = 3000) {
         }, duration);
     }
 }
-
-/* Deprecated: Use Product Manager instead
-async function addMatrixColumn() {
-    const product = prompt("请输入新机型名称:");
-    if (!product) return;
-    try {
-        const res = await api('/matrix/add_column', 'POST', { product_name: product });
-        if (res.error) alert(res.error);
-        else {
-            alert('添加成功');
-            loadMatrixData(matrixCurrentPage);
-        }
-    } catch (e) {
-        alert('添加失败: ' + e.message);
-    }
-}
-*/
 
 // ==========================================
 // Matrix Clone Config Modal
@@ -29728,6 +29902,7 @@ async function saveProductCatalog() {
 
     const res = await api('/kb/product_catalog', 'POST', {
         catalog: productCatalog,
+        baseline: productCatalogBaseline,
         release_statuses: productReleaseStatuses,
         confirm_cleanup: !!impact.requires_confirmation
     });
@@ -30256,6 +30431,7 @@ function renderModelMappingTable() {
             const nameInput = document.createElement('input');
             nameInput.type = 'text';
             nameInput.className = 'mm-category-input';
+            nameInput.readOnly = !accountCan('product_catalog.mappings');
             nameInput.value = category;
             nameInput.onchange = (e) => renameMappingCategory(category, e.target.value);
 
@@ -30338,7 +30514,7 @@ function renderModelMappingTable() {
             tdName.appendChild(cnt);
 
             const enterEdit = () => {
-                if (!tdName.isConnected || tdName.querySelector('textarea')) return;
+                if (!accountCan('product_catalog.mappings') || !tdName.isConnected || tdName.querySelector('textarea')) return;
                 const nameInput = document.createElement('textarea');
                 nameInput.className = 'mm-category-input mm-category-edit';
                 nameInput.value = category;
@@ -31272,22 +31448,21 @@ window.addEventListener('DOMContentLoaded', async () => {
 
         // Multi-account members begin on an explicitly authorized module.
         if (status.role === 'member') {
-          const granted = memberGrants;
-          const available = accountTabs;
-          document.querySelectorAll('.workbench-nav-btn').forEach(button => {
-            const tab = button.id.replace(/^tab-/, '');
-            button.style.display = available[tab] && granted.has(available[tab]) ? '' : 'none';
+          filterWorkbenchNav('');
+          document.querySelectorAll('.workbench-flow-step').forEach(step => {
+            const group = document.querySelector('[data-nav-group="' + step.dataset.flowKey + '"]');
+            step.hidden = !group || group.hidden;
           });
-          const firstTab = Object.keys(available).find(tab => granted.has(available[tab]));
+          const firstTab = document.querySelector('.workbench-nav-btn:not([hidden])')?.id.replace(/^tab-/, '');
           if (firstTab) {
             switchTab(firstTab);
             if (firstTab === 'kbView') await loadKBProductCategoryChips();
           } else {
             document.querySelectorAll('.workbench-views > *').forEach(view => view.classList.add('d-none'));
             const title = document.getElementById('currentModuleTitle');
-            if (title) title.textContent = '暂无已授权功能，请联系主账号';
+            if (title) title.textContent = status.can_manage_accounts ? '账号管理' : '暂无已授权功能，请联系主账号';
             const desc = document.getElementById('currentModuleDesc');
-            if (desc) desc.textContent = '授权后请刷新页面。';
+            if (desc) desc.textContent = status.can_manage_accounts ? '点击右上角「账号管理」创建和管理直属下级。' : '授权后请刷新页面。';
           }
         } else {
           switchTab('kbView');
@@ -31356,7 +31531,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     'modSearchId',
     'modSearchProduct',
     'modSearchQuestion',
-    'modSearchAnswer'
+    'modSearchAnswer',
+    'modSearchModifier'
   ];
 
   searchInputIds.forEach(inputId => {
@@ -31607,7 +31783,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
 
   // Modifications filters support Enter to search.
-  ['modSearchId', 'modSearchProduct', 'modSearchQuestion', 'modSearchAnswer'].forEach((inputId) => {
+  ['modSearchId', 'modSearchProduct', 'modSearchQuestion', 'modSearchAnswer', 'modSearchModifier'].forEach((inputId) => {
     const el = document.getElementById(inputId);
     if (!el) return;
     el.addEventListener('keydown', (e) => {

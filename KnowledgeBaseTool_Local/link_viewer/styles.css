@@ -5264,6 +5264,10 @@ td:has(.kb-cell-actions-top) {
   font-size: 11px;
 }
 
+.workbench-nav-btn[hidden], .workbench-nav-group[hidden], .workbench-flow-step[hidden] {
+  display: none !important;
+}
+
 .workbench-nav-btn {
   min-height: 40px;
   padding: 9px 11px;
@@ -6552,7 +6556,7 @@ button[type="submit"],
 }
 
 #modificationsView .mod-filter-grid-primary {
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
 }
 
 #modificationsView .mod-filter-grid-secondary {

@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="design-system.css?v=3">
   
   <!-- 原有样式 -->
-  <link rel="stylesheet" href="styles.css?v=68">
+  <link rel="stylesheet" href="styles.css?v=69">
   <link rel="stylesheet" href="extra_styles.css?v=130">
   <link rel="stylesheet" href="clone-review-polish.css?v=3">
   <!-- 滚动性能优化 -->
@@ -354,7 +354,7 @@
       <p id="loginStatus" class="login-status" role="status" aria-live="polite"></p>
     </section>
     <script src="login_bootstrap.js?v=1"></script>
-    <script src="account_management.js?v=5" defer></script>
+    <script src="account_management.js?v=13" defer></script>
 
     <section id="mainContent" class="d-none">
       <div class="header-info workbench-header">
@@ -501,7 +501,7 @@
                     <button onclick="openExportModal()" class="action-btn btn-secondary-outline">📤 导出</button>
                     <button id="kbPreviewSelectedBtn" class="action-btn btn-secondary-outline">👁️ 仅看选中</button>
                     <button id="kbCompareSelectedBtn" onclick="openKBCompareFromSelection()" class="action-btn btn-secondary-outline">🔍 对比</button>
-                    <button onclick="showRevisionModal()" class="success-btn btn-success-solid" title="将所有修改中/删除中的状态重置为未调整">✅ 完成修订</button>
+                    <button onclick="showRevisionModal()" class="success-btn btn-success-solid" title="提交全库修改并永久删除所有删除中的知识">✅ 完成修订</button>
                     <button id="kbDeleteSelectedBtn" onclick="deleteSelectedKBItems()" class="danger-btn btn-danger-solid">🗑️ 删除</button>
                     <button id="kbBatchEditBtn" onclick="openKBBatchEditModal()" class="action-btn btn-secondary-outline">批量编辑</button>
                 </div>
@@ -2609,6 +2609,9 @@
                         <input type="text" id="modSearchProduct" name="modSearchProduct" placeholder="搜索产品型号…" class="form-control" autocomplete="off" aria-label="按产品型号筛选修改记录">
                     </label>
                     <label class="mod-filter-field">
+                        <input type="text" id="modSearchModifier" name="modSearchModifier" placeholder="搜索操作人…" class="form-control" autocomplete="off" aria-label="按操作人筛选修改记录">
+                    </label>
+                    <label class="mod-filter-field">
                         <select id="modSourceSelect" name="modSourceSelect" class="form-control" onchange="loadModifications(1)" aria-label="按来源模块筛选修改记录">
                             <option value="">全部来源模块</option>
                             <option value="知识库管理">知识库管理</option>
@@ -2666,6 +2669,7 @@
                             <th class="col-check" style="width: 44px; text-align:center;"><input type="checkbox" id="modSelectAll" aria-label="全选当前页可归档或删除的修改记录"></th>
                             <th class="col-op" style="width: 90px;">操作</th>
                             <th class="col-id sortable" data-mod-sort-by="kb_id" style="width: 160px; cursor: pointer;">问题编号</th>
+                            <th class="col-modifier" style="width: 120px;">操作人</th>
                             <th class="col-question sortable" data-mod-sort-by="question" style="width: 260px; cursor: pointer;">问题</th>
                             <th class="col-qtype" style="width: 130px;">问题类型</th>
                             <th class="col-answer" style="width: 320px;">答案</th>
@@ -2686,7 +2690,7 @@
                         </tr>
                     </thead>
                     <tbody id="modTableBody">
-                        <tr><td colspan="20" class="empty-message">无数据</td></tr>
+                        <tr><td colspan="21" class="empty-message">无数据</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -4740,7 +4744,7 @@ G10 系列: G10S, G10S Pro"></textarea>
     </div>
 
     <script src="comparison_matrix.js?v=10"></script>
-<script src="app_v8.js?v=20261221-accounts"></script>
+<script src="app_v8.js?v=2026122107"></script>
 
   <!-- Outside the scrolling filter row so the dropdown is never clipped. -->
   <div id="kbTagFilterDropdown" class="kb-tag-filter-dropdown" role="dialog" aria-labelledby="kbTagFilterTitle" hidden>

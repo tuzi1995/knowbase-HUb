@@ -1941,9 +1941,15 @@ def dispatch_kb_v1_sync_event(sync_id):
 
 @app.route('/login', methods=['POST'])
 def login():
+    def invalid_credentials():
+        message = '登录失败，请检查用户名和密码。'
+        if app.config.get('MULTI_ACCOUNT_ENABLED'):
+            message += '子账号请联系主账号确认启用状态或重置密码。'
+        return jsonify(success=False, message=message), 401
+
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ('username', 'password')):
-        return jsonify(success=False, message='Invalid credentials'), 401
+        return invalid_credentials()
     user = User.query.filter_by(username=data.get('username')).first()
     if user and check_password_hash(user.password_hash, data.get('password')):
         if app.config.get('MULTI_ACCOUNT_ENABLED', False):
@@ -1954,14 +1960,14 @@ def login():
                 app.logger.exception('account profile unavailable')
                 return jsonify({'success': False, 'message': '账号服务不可用'}), 503
             if not account_profile or not account_profile['active']:
-                return jsonify({'success': False, 'message': 'Invalid credentials'}), 401
+                return invalid_credentials()
             session.clear()
             session['account_session_version'] = account_profile['session_version']
         login_user(user)
         if app.config.get('MULTI_ACCOUNT_ENABLED'):
             session.permanent = True
         return jsonify({'success': True, 'username': user.username})
-    return jsonify({'success': False, 'message': 'Invalid credentials'}), 401
+    return invalid_credentials()
 
 @app.route('/logout', methods=['POST'])
 @login_required
@@ -1976,7 +1982,10 @@ def status():
             import account_store
             account_profile = g.account_profile
             return jsonify({'logged_in': True, 'username': current_user.username,
-                            'role': account_profile['role'], 'permissions': account_profile['permissions']})
+                            'role': account_profile['role'], 'permissions': account_profile['permissions'],
+                            'can_manage_accounts': account_profile['role'] == 'owner' or any(
+                                (p['module'], p['action']) == account_store.MANAGE_CHILDREN for p in account_profile['permissions']),
+                            'account_tabs': account_store.ACCOUNT_TABS})
         return jsonify({'logged_in': True, 'username': current_user.username})
     return jsonify({'logged_in': False})
 
@@ -2136,10 +2145,14 @@ def api_new_product_release_workspace():
     payload = _NEW_PRODUCT_RELEASE_SERVICE.workspace_state()
     if app.config.get('MULTI_ACCOUNT_ENABLED') and g.account_profile['role'] == 'member':
         import account_policy
-        if not account_policy.permits(g.account_profile, 'modification_records.view'):
+        if not account_policy.permits(g.account_profile, 'pending_records.view'):
             payload.pop('pending_records', None)
             payload.pop('pending_modification_records', None)
-        payload.pop('outbox', None)
+        if account_policy.permits(g.account_profile, 'new_product_entry.retry'):
+            payload['outbox'] = [{key: row.get(key) for key in ('batch_id', 'status')}
+                                 for row in payload.get('outbox') or []]
+        else:
+            payload.pop('outbox', None)
     return jsonify(payload)
 
 
@@ -2220,6 +2233,8 @@ def api_new_product_release_reapply():
 def api_new_product_release_outbox_retry():
     payload = _release_user_payload()
     batch_id = payload.get('batch_id') or payload.get('id')
+    if app.config.get('MULTI_ACCOUNT_ENABLED') and not str(batch_id or '').strip():
+        return jsonify(ok=False, message='请选择重试批次'), 400
     result = _NEW_PRODUCT_RELEASE_SERVICE.retry_outbox(batch_id)
     if not result['ok']:
         return jsonify(result), result.get('status_code', 403)
@@ -2406,6 +2421,13 @@ def api_new_product_release_pending_change(kb_id):
 @login_required
 def api_new_product_release_replace_pending(pending_id):
     payload = _release_user_payload()
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        snapshot = payload.get('snapshot')
+        if (not isinstance(snapshot, dict) or set(snapshot) != {'question', 'answer'}
+                or not all(isinstance(v, str) and v.strip() for v in snapshot.values())
+                or payload.get('public_kb_confirmed') is not True):
+            return jsonify(ok=False, message='请确认待上线内容并提供完整的问题和答案'), 400
+        payload['_multi_account'] = True
     result = _NEW_PRODUCT_RELEASE_SERVICE.replace_pending(pending_id, payload)
     return (jsonify(result), result.get('status_code', 409)) if not result.get('ok') else jsonify(result)
 
@@ -3938,6 +3960,29 @@ def handle_product_catalog():
         release_statuses = {}
     if not new_catalog or not isinstance(new_catalog, dict):
         return jsonify({'success': False, 'message': 'Invalid catalog format'}), 400
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        import account_policy
+        previous = parse_product_catalog()
+        if payload.get('baseline') != previous:
+            return jsonify(success=False, message='型号库已变化，请刷新后重新操作'), 409
+        if any(not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values)
+               for values in new_catalog.values()):
+            return jsonify(success=False, message='型号库格式无效'), 400
+        def entries(catalog):
+            return {(k, v) for k, values in catalog.items() for v in [None, *values]}
+        old, new = entries(previous), entries(new_catalog)
+        required = []
+        required.append('product_catalog.save')
+        if new - old:
+            required.append('product_catalog.create')
+        if old - new:
+            required.append('product_catalog.delete')
+        if not account_policy.permits(g.account_profile, ' '.join(required)):
+            return jsonify(success=False, message='请核对新增、删除或保存型号库的授权'), 403
+        if g.account_profile['role'] != 'owner' and isinstance(release_statuses, dict):
+            for model in _flatten_catalog_models(new_catalog) - _flatten_catalog_models(previous):
+                if release_statuses.get(model, 'pending_release') not in ('pending', 'pending_release'):
+                    return jsonify(success=False, message='新型号须通过新品录入流程上线'), 403
     new_catalog = _without_hidden_models_in_catalog(new_catalog)
 
     try:
@@ -4102,6 +4147,21 @@ def preview_product_catalog_update():
     if not isinstance(new_catalog, dict):
         return jsonify({'success': False, 'message': 'Invalid catalog format'}), 400
     new_catalog = _without_hidden_models_in_catalog(new_catalog)
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        import account_policy
+        previous = parse_product_catalog()
+        if payload.get('baseline') != previous:
+            return jsonify(success=False, message='型号库已变化，请刷新后重新操作'), 409
+        if any(not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values)
+               for values in new_catalog.values()):
+            return jsonify(success=False, message='型号库格式无效'), 400
+        entries = lambda catalog: {(category, model) for category, values in catalog.items() for model in [None, *values]}
+        old, new = entries(previous), entries(new_catalog)
+        required = ['product_catalog.save']
+        if new - old: required.append('product_catalog.create')
+        if old - new: required.append('product_catalog.delete')
+        if not account_policy.permits(g.account_profile, ' '.join(required)):
+            return jsonify(success=False, message='请核对新增、删除及保存型号库的授权'), 403
     try:
         return jsonify({'success': True, 'impact': _build_product_catalog_impact(new_catalog)})
     except Exception as exc:
@@ -6430,6 +6490,16 @@ def kb_compare_ai_merge():
         safe_message = 'AI 输出未通过校验，请稍后重试。'
     return jsonify({'success': False, 'message': safe_message}), 500
 
+@app.route('/api/kb/compare/rows', methods=['GET'])
+@login_required
+def kb_compare_rows():
+    # Require an explicit selection so comparison never falls back to listing the KB.
+    ids = request.args.get('ids', '').split(',')
+    if len(ids) > 80 or not all(item.strip() for item in ids):
+        return jsonify(success=False, message='请指定 1 至 80 个对比编号'), 400
+    return get_kb_data()
+
+
 @app.route('/api/kb/data', methods=['GET'])
 @login_required
 def get_kb_data():
@@ -7259,6 +7329,9 @@ def _activity_archive_rows(client, wiki_ids):
     ids = list(dict.fromkeys(ids))
     if not ids:
         return []
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        return client.select_all('knowledge_base_v1', use_formal=False, order_by='question_wiki_id',
+                                 filters={'question_wiki_id': _postgrest_in_str(ids), 'kb_scope': 'eq.formal'})
     return _formal_select_all(
         client,
         'knowledge_base_v1',
@@ -7418,6 +7491,9 @@ def _activity_archive_write_modifications(client, rows, actor, change_type, oper
         records = [record for record in records if record.get('operation_id') not in existing_operation_ids]
         if not records:
             return ''
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        _write_kb_revision_logs(client, records)
+        return ''
     response = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', records)
     if response is None or getattr(response, 'status_code', 500) >= 400:
         return getattr(response, 'text', '') if response is not None else '活动操作日志写入失败'
@@ -7433,7 +7509,8 @@ def _activity_archive_snapshot_conflicts(records, existing_rows):
     for row in existing_rows or []:
         wiki_id = str(row.get('question_wiki_id') or '').strip()
         expected = snapshots.get(wiki_id)
-        if not isinstance(expected, dict):
+        if not isinstance(expected, dict) or (app.config.get('MULTI_ACCOUNT_ENABLED') and
+                (expected.get('content_version') != row.get('content_version') or row.get('review_status') == 'deleting')):
             conflicts.append(wiki_id)
             continue
         for field in _kb_all_fields_allowlist() - {'question_wiki_id', 'review_status'}:
@@ -7463,6 +7540,8 @@ def _activity_archive_finish(client, batch, records, actor):
     if audit_error:
         raise RuntimeError(f'活动暂存操作日志写入失败：{audit_error}')
 
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        client.commit_deferred_transaction()
     batch.status = 'archived'
     batch.completed_at = batch.completed_at or datetime.now(timezone.utc).replace(tzinfo=None)
     batch.last_error = ''
@@ -8205,6 +8284,8 @@ def _delete_kb_items_physical(client, ids, strict_related=False):
             related[table] += len(batch_ids)
 
         delete_filters = {'question_wiki_id': id_filter}
+        if app.config.get('MULTI_ACCOUNT_ENABLED'):
+            delete_filters.update(kb_scope='eq.formal')
         if strict_related:
             delete_filters.update(kb_scope='eq.formal', review_status='eq.deleting')
         delete_resp = client.delete('knowledge_base_v1', delete_filters)
@@ -9717,8 +9798,12 @@ def commit_kb_compare_merge():
                 version = int(row.get('content_version') or 1)
             except (TypeError, ValueError):
                 version = 1
+            delete_patch = {'review_status': 'deleting'}
+            if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                delete_patch['content_version'] = version + 1
+                record.update(base_version=version, committed_version=version + 1)
             response = _require_kb_write_response(client.update(
-                'knowledge_base_v1', {'review_status': 'deleting'}, {
+                'knowledge_base_v1', delete_patch, {
                     'question_wiki_id': f'eq.{wiki_id}', 'kb_scope': 'eq.formal',
                     'content_version': f'eq.{version}',
                     'review_status': f"eq.{row.get('review_status') or 'unadjusted'}",
@@ -9797,8 +9882,10 @@ def create_activity_archive():
     if not client:
         return jsonify({'success': False, 'message': '本地主库未配置'}), 500
     _activity_archive_require_immediate_persistence(client)
-
+    multi = app.config.get('MULTI_ACCOUNT_ENABLED')
     try:
+        if multi:
+            client.begin_kb_revision_transaction()
         already_archived = {
             row[0]
             for row in db.session.query(ActivityArchiveRecord.question_wiki_id)
@@ -9828,6 +9915,12 @@ def create_activity_archive():
                 'missing_ids': missing_ids,
             }), 409
 
+        if multi:
+            versions = payload.get('expected_versions')
+            if not isinstance(versions, dict) or any(
+                    type(versions.get(key)) is not int or versions[key] != row.get('content_version')
+                    or row.get('review_status') == 'deleting' for key, row in rows_by_id.items()):
+                return jsonify(success=False, message='知识已变更或正在删除，请刷新后重新选择'), 409
         tags_by_wiki_id = _activity_archive_tags_by_wiki_id(client, ids)
         actor = current_user.username if current_user.is_authenticated else 'system'
         batch = ActivityArchiveBatch(
@@ -9873,7 +9966,7 @@ def create_activity_archive():
             return jsonify({
                 'success': False,
                 'batch_id': batch.id,
-                'message': '内容已从主库移除，但暂存审计未完成；请重试暂存以完成对账。',
+                'message': '暂存审计未完成，请核对批次并重试暂存。',
                 'detail': batch.last_error,
             }), 502
         return jsonify({
@@ -9901,6 +9994,11 @@ def create_activity_archive():
         return jsonify({'success': False, 'message': str(exc)}), 500
 
 
+    finally:
+        if multi:
+            _finish_kb_revision_write(client)
+
+
 @app.route('/api/kb/activity-archives/<batch_id>/retry-archive', methods=['POST'])
 @login_required
 def retry_activity_archive(batch_id):
@@ -9916,8 +10014,10 @@ def retry_activity_archive(batch_id):
     if not client:
         return jsonify({'success': False, 'message': '本地主库未配置'}), 500
     _activity_archive_require_immediate_persistence(client)
-
+    multi = app.config.get('MULTI_ACCOUNT_ENABLED')
     try:
+        if multi:
+            client.begin_kb_revision_transaction()
         claimed = ActivityArchiveBatch.query.filter(
             ActivityArchiveBatch.id == batch.id,
             ActivityArchiveBatch.status == 'archive_failed',
@@ -9934,7 +10034,8 @@ def retry_activity_archive(batch_id):
         if conflicts:
             raise RuntimeError('主库中以下编号的内容已变化，未继续移除：' + '、'.join(conflicts))
 
-        deletion = _delete_kb_items_physical(client, ids)
+        remaining = [row['question_wiki_id'] for row in existing_rows] if multi else ids
+        deletion = _delete_kb_items_physical(client, remaining)
         if not deletion.get('success'):
             raise RuntimeError(str(deletion.get('message') or '主库移除失败'))
         actor = current_user.username if current_user.is_authenticated else 'system'
@@ -9953,6 +10054,11 @@ def retry_activity_archive(batch_id):
             batch.last_error = str(exc)[:2000]
             db.session.commit()
         return jsonify({'success': False, 'batch_id': str(batch_id), 'message': str(exc)}), 502
+
+
+    finally:
+        if multi:
+            _finish_kb_revision_write(client)
 
 
 @app.route('/api/kb/activity-archives/<batch_id>/restore', methods=['POST'])
@@ -9976,8 +10082,10 @@ def restore_activity_archive(batch_id):
     if not client:
         return jsonify({'success': False, 'message': '本地主库未配置'}), 500
     _activity_archive_require_immediate_persistence(client)
-
+    multi = app.config.get('MULTI_ACCOUNT_ENABLED')
     try:
+        if multi:
+            client.begin_kb_revision_transaction()
         ids = [str(record.question_wiki_id) for record in records]
         claimed = ActivityArchiveBatch.query.filter(
             ActivityArchiveBatch.id == batch.id,
@@ -10007,6 +10115,10 @@ def restore_activity_archive(batch_id):
         conflicting_ids = []
         for wiki_id, existing_row in existing_by_id.items():
             expected_row = snapshots_by_id.get(wiki_id, {})
+            if multi and (existing_row.get('content_version') != int(expected_row.get('content_version') or 1) + 1
+                          or existing_row.get('review_status') != 'modifying'):
+                conflicting_ids.append(wiki_id)
+                continue
             fields = _kb_all_fields_allowlist() - {'question_wiki_id', 'review_status'}
             for field in fields:
                 expected = expected_row.get(field)
@@ -10035,6 +10147,9 @@ def restore_activity_archive(batch_id):
             row = snapshots_by_id[str(record.question_wiki_id)]
             row = dict(row)
             row['question_wiki_id'] = record.question_wiki_id
+            if multi:
+                row['kb_scope'] = 'formal'
+                row['content_version'] = int(row.get('content_version') or 1) + 1
             row['review_status'] = 'modifying'
             row['update_time'] = now
             restore_rows.append(row)
@@ -10070,6 +10185,8 @@ def restore_activity_archive(batch_id):
         if log_error:
             raise RuntimeError(f'活动恢复操作日志写入失败：{log_error}')
 
+        if multi:
+            client.commit_deferred_transaction()
         for record in records:
             record.restored_at = datetime.now(timezone.utc).replace(tzinfo=None)
         batch.status = 'restored'
@@ -10090,6 +10207,11 @@ def restore_activity_archive(batch_id):
         db.session.commit()
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(exc)}), 500
+
+    finally:
+        if multi:
+            _finish_kb_revision_write(client)
+
 
 @app.route('/api/kb/tags', methods=['GET'])
 @login_required
@@ -10347,6 +10469,8 @@ def put_kb_item_tags():
 @app.route('/api/kb/complete_revision', methods=['POST'])
 @login_required
 def complete_revision():
+    if app.config.get('MULTI_ACCOUNT_ENABLED') and (request.get_json(silent=True) or {}).get('confirm_complete') is not True:
+        return jsonify(success=False, message='请确认全库修订并永久移除所有删除中的知识'), 409
     client = None
     try:
         client = get_supabase_client()
@@ -10900,6 +11024,7 @@ def export_kb_modifications_raw():
                 'link_type': it.get('link_type'),
                 'link_url': it.get('link_url'),
                 'source_module': it.get('source_module'),
+                'modifier': it.get('modifier'),
                 'modify_time': it.get('modify_time'),
                 'before': json.dumps(it.get('before'), ensure_ascii=False) if it.get('before') is not None else '',
                 'after': json.dumps(it.get('after'), ensure_ascii=False) if it.get('after') is not None else '',
@@ -12050,6 +12175,11 @@ def preview_archive():
         ids_params = request.args.getlist('ids')
         ids = ids_params if len(ids_params) > 1 else (ids_params[0] if ids_params else None)
         normalized, raw_ids = _collect_archive_candidates(client, operation_id=operation_id, ids=ids)
+        if app.config.get('MULTI_ACCOUNT_ENABLED'):
+            import account_policy
+            if not account_policy.permits(g.account_profile, 'modification_records.manage'):
+                if not str(operation_id or '').strip() or any(it.get('modifier') != current_user.username for it in normalized):
+                    return jsonify(success=False, message='只能预览本人提交的映射批次'), 403
         samples = []
         for it in normalized[:5]:
             samples.append({
@@ -18021,7 +18151,7 @@ def kb_template():
     # Create a DataFrame with the required columns
     columns = [
         'ID', '问题类型', '问题', '答案', '答案类型', 'BM25', '相似问题', 
-        '错误列表', '关键词', '图片链接', '视频链接', '文件链接', '跳转链接类型', '跳转链接（url/key）', '更新时间', '型号', '产品名称'
+        '错误列表', '关键词', '图片链接', '视频链接', '文件链接', '跳转链接类型', '跳转链接（url/key）', '更新时间', '型号', '产品品类'
     ]
     # Add a sample row to help user understand format
     sample_data = [{
@@ -18041,7 +18171,7 @@ def kb_template():
         '跳转链接（url/key）': 'http://example.com/manual',
         '更新时间': '2024-01-01',
         '型号': 'SD-2024',
-        '产品名称': 'SmartDevice'
+        '产品品类': 'SmartDevice'
     }]
     df = pd.DataFrame(sample_data, columns=columns)
     
@@ -18753,6 +18883,68 @@ def kb_compare_parse_ids():
         return jsonify({'success': False, 'message': str(e)}), 500
 
 
+def _read_kb_import_table(file):
+    # Treat ID columns as text so an ID such as 0012 is not imported as 12.
+    mapping = _kb_import_column_mapping()
+    types = {key: str for key, value in mapping.items() if value == 'question_wiki_id'}
+    reader = pd.read_csv if file.filename.lower().endswith('.csv') else pd.read_excel
+    df = reader(file, dtype=types)
+    # Older templates contained both 型号 and 产品名称, aliases of the same field.
+    if '型号' in df.columns and '产品名称' in df.columns:
+        df['型号'] = df['型号'].fillna(df['产品名称'])
+        df.drop(columns=['产品名称'], inplace=True)
+    return df
+
+
+def _append_multi_account_kb(client, records):
+    """Insert new IDs and their audit rows together. Never enter the legacy upsert path."""
+    error = _kb_revision_client_error(client)
+    if error:
+        return error
+    if not records or any(not _normalize_kb_import_id(r.get('question_wiki_id')) for r in records):
+        return jsonify(success=False, message='批量新增需要每条记录都有 ID，请检查文件。'), 400
+    try:
+        client.begin_kb_revision_transaction()
+        before = _read_v1_sync_rows(client)
+        existing = {str(row['question_wiki_id']) for row in before}
+        added, skipped, logs = [], [], []
+        for record in records:
+            wiki_id = _normalize_kb_import_id(record['question_wiki_id'])
+            if wiki_id in existing:
+                skipped.append(wiki_id)
+                continue
+            existing.add(wiki_id)
+            record.update(question_wiki_id=wiki_id, review_status='unadjusted', content_version=1)
+            added.append(record)
+            snapshot = {key: value for key, value in record.items() if key in _kb_all_fields_allowlist()}
+            log = _build_kb_modification_record('数据设置批量新增', current_user.username, 'create',
+                                               wiki_id, None, snapshot, sorted(snapshot), record)
+            log['committed_version'] = 1
+            logs.append(log)
+        if added:
+            _require_kb_write_response(client.insert('knowledge_base_v1', added), '批量新增')
+            _write_kb_revision_logs(client, logs)
+            after = _read_v1_sync_rows(client)
+        client.commit_deferred_transaction()
+    except Exception:
+        app.logger.exception('KB append failed')
+        return jsonify(success=False, message='批量新增失败，请核对文件和数据库状态后重试。'), 500
+    finally:
+        _finish_kb_revision_write(client)
+    result = dict(success=True, mode='append', count=len(added),
+                  stats=dict(added=len(added), skipped=len(skipped), total=len(records), updated=0))
+    if added:
+        try:
+            event = create_import_snapshot(_DB_PATH, _KB_V1_SYNC_ARTIFACT_DIR, before, after,
+                                           'append', current_user.username)
+            if g.account_profile['role'] == 'owner':
+                result['sync_event'] = event
+        except Exception:
+            app.logger.exception('KB append snapshot failed after commit')
+            result['sync_event_error'] = '导入已提交，但未能生成同步快照，请联系主账号。'
+    return jsonify(result)
+
+
 @app.route('/api/kb/import', methods=['POST'])
 @login_required
 def kb_import():
@@ -18769,11 +18961,7 @@ def kb_import():
         return jsonify({'success': False, 'message': 'Empty filename'}), 400
 
     try:
-        # Read Excel or CSV file
-        if file.filename.lower().endswith('.csv'):
-            df = pd.read_csv(file)
-        else:
-            df = pd.read_excel(file)
+        df = _read_kb_import_table(file)
         required_cols = ['image_urls', 'video_urls', 'file_urls', 'link_type', 'link_url']
         missing_cols = [c for c in required_cols if not _supabase_has_column(client, 'knowledge_base_v1', c)]
         if missing_cols:
@@ -19012,6 +19200,9 @@ def kb_import():
         
         # Reconstruct list: unique IDs + records without ID
         processed_records = list(unique_map.values()) + no_id_records
+
+        if app.config.get('MULTI_ACCOUNT_ENABLED'):
+            return _append_multi_account_kb(client, processed_records)
 
         # Batch insert (upsert/insert/overwrite)
         batch_size = 100
@@ -19611,7 +19802,7 @@ def kb_check_duplicates():
         return jsonify({'success': False, 'message': 'Empty filename'}), 400
 
     try:
-        df = pd.read_excel(file)
+        df = _read_kb_import_table(file)
         # Mapping is shared with import so preview semantics match actual import.
         column_mapping = _kb_import_column_mapping()
         df.rename(columns=column_mapping, inplace=True)
@@ -19630,6 +19821,16 @@ def kb_check_duplicates():
             if s:
                 file_ids.append(s)
         
+        if app.config.get('MULTI_ACCOUNT_ENABLED') and (request.form.get('mode') == 'append' or (
+                g.account_profile['role'] == 'member' and not any(
+                    p['module'] == 'knowledge_base' and p['action'] == 'view' for p in g.account_profile['permissions']))):
+            # Preview only the supplied IDs. No content comparison or missing-ID export.
+            if not file_ids or any(not _normalize_kb_import_id(value) for value in df['question_wiki_id']):
+                return jsonify(success=False, message='批量新增需要每条记录都有 ID，请检查文件。'), 400
+            ids = sorted(set(file_ids))
+            existing = client._execute_query(
+                'SELECT question_wiki_id FROM knowledge_base_v1 WHERE question_wiki_id = ANY(%s)', (ids,))
+            return jsonify(success=True, duplicates_count=len(existing), new_count=len(ids) - len(existing), report=[])
         delete_missing_requested = str(request.form.get('delete_missing') or '').strip().lower() in ('1', 'true', 'yes', 'y')
         if not file_ids:
             return jsonify({
@@ -20966,7 +21167,11 @@ def _sm_apply_ai_reviews(results, embedding_config, on_update=None):
 @login_required
 def sm_embedding_config():
     if request.method == 'GET':
-        return jsonify({'success': True, 'config': _sm_public_embedding_config()})
+        config = _sm_public_embedding_config()
+        if getattr(g, 'account_profile', {}).get('role') == 'member':
+            config = {'model': config.get('model'), 'threshold': config.get('threshold'),
+                      'ai_review': {'enabled': config.get('ai_review', {}).get('enabled', False)}}
+        return jsonify({'success': True, 'config': config})
     try:
         config = _sm_save_embedding_config(request.json or {})
         return jsonify({'success': True, 'config': _sm_public_embedding_config(config)})
@@ -21107,6 +21312,8 @@ def _kd_task_username():
 
 
 def _kd_task_owned(task):
+    if getattr(g, 'account_profile', {}).get('role') == 'member':
+        return bool(task and task.username == _kd_task_username())
     return bool(task and (not task.username or task.username == _kd_task_username()))
 
 
@@ -22042,6 +22249,10 @@ def kb_duplicate_index_cancel():
     job = KBDuplicateIndexJob.query.get(job_id) if job_id else None
     if not _kd_index_job_owned(job):
         return jsonify({'success': False, 'message': '索引任务不存在'}), 404
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        import account_policy
+        if not account_policy.permits(g.account_profile, 'index_start', {'mode': job.mode}):
+            return jsonify(success=False, message='无权取消此类型的索引任务'), 403
     if job.status != 'running':
         return jsonify({'success': False, 'message': '索引任务当前不可取消'}), 409
     _kd_update_index_job(job_id, cancel_requested=True, message='正在取消索引任务')
@@ -22545,13 +22756,16 @@ def _sm_fetch_baseline_items(client, table, models):
     or_filter = _sm_build_models_or_filter(models)
     if or_filter:
         filters['or'] = or_filter
+    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+        filters['kb_scope'] = 'eq.formal'
     rows = client.select_all(
         table,
         filters=filters,
         order_by='question_wiki_id',
         order_dir='asc',
-        columns='question_wiki_id,question,answer,product_name,product_category_name',
-        page_size=1000
+        columns='question_wiki_id,question,answer,product_name,product_category_name,content_version,review_status',
+        page_size=1000,
+        **({'use_formal': False} if app.config.get('MULTI_ACCOUNT_ENABLED') else {})
     )
     out = []
     for r in rows or []:
@@ -22565,7 +22779,9 @@ def _sm_fetch_baseline_items(client, table, models):
             'question': r.get('question') or '',
             'answer': r.get('answer') or '',
             'product_name': r.get('product_name') or '',
-            'product_category_name': r.get('product_category_name') or ''
+            'product_category_name': r.get('product_category_name') or '',
+            'content_version': r.get('content_version'),
+            'review_status': r.get('review_status')
         })
     return out
 
@@ -22743,6 +22959,24 @@ def sm_excel_parse():
         return jsonify({'success': False, 'message': 'File is required'}), 400
     try:
         faq_items, kb_items = _sm_parse_compare_excel(file)
+        if app.config.get('MULTI_ACCOUNT_ENABLED') and kb_items:
+            client = get_supabase_client()
+            ids = list(dict.fromkeys(item['question_wiki_id'] for item in kb_items))
+            if not client:
+                return jsonify(success=False, message='本地主库未配置'), 503
+            rows = client.select_all('knowledge_base_v1', use_formal=False,
+                filters={'kb_scope': 'eq.formal', 'question_wiki_id': _postgrest_in_str(ids)},
+                columns='question_wiki_id,question,answer,content_version,review_status', order_by='question_wiki_id')
+            by_id = {str(row.get('question_wiki_id')): row for row in rows if isinstance(row, dict)}
+            stale = []
+            for item in kb_items:
+                live = by_id.get(item['question_wiki_id'])
+                if not live or live.get('review_status') == 'deleting' or str(live.get('question') or '').strip() != item['question'].strip() or str(live.get('answer') or '').strip() != item['answer'].strip():
+                    stale.append(item['question_wiki_id'])
+                else:
+                    item['content_version'] = int(live.get('content_version') or 1)
+            if stale:
+                return jsonify(success=False, message='上传知识内容已过期，请下载最新模板或重新导出后比对', stale_ids=stale[:20]), 409
         return jsonify({
             'success': True,
             'faq_items': faq_items,
@@ -23038,7 +23272,8 @@ def _sm_run_compare_job(job_id, username, table, models, faq_items, kb_items, th
                     'question_wiki_id': wid,
                     'question': q,
                     'answer': a,
-                    'product_name': m
+                    'product_name': m,
+                    'content_version': r.get('content_version'),
                 })
         else:
             client = get_supabase_client()
@@ -23176,6 +23411,7 @@ def _sm_run_compare_job(job_id, username, table, models, faq_items, kb_items, th
                     'q_sim': float(best_q),
                     'a_sim': float(best_a),
                     'score': float(best_score if best_score >= 0 else 0.0),
+                    'content_version': (best or {}).get('content_version'),
                     'algorithm': algorithm,
                     'embedding_model': embedding_model if algorithm == 'embedding' else '',
                     'fallback_reason': fallback_reason if algorithm != 'embedding' else '',
@@ -23320,6 +23556,7 @@ def sm_compare_start():
     username = current_user.username if current_user.is_authenticated else ''
     with _SM_LOCK:
         _SM_JOBS[job_id] = {
+            'username': username,
             'ts': time.time(),
             'status': 'running',
             'total': len(faq_items),
@@ -23345,13 +23582,14 @@ def sm_compare_status():
         return jsonify({'success': False, 'message': 'job_id is required'}), 400
     _sm_cleanup()
     out = None
+    member = getattr(g, 'account_profile', {}).get('role') == 'member'
     with _SM_LOCK:
         job = _SM_JOBS.get(job_id)
-        if job:
+        if job and (not member or job.get('username') == current_user.username):
             out = dict(job)
     if out is None:
         j = _sm_db_get_job(job_id)
-        if not j:
+        if not j or (member and j.username != current_user.username):
             return jsonify({'success': False, 'message': 'job not found'}), 404
         out = {
             'status': j.status,
@@ -23578,7 +23816,7 @@ def sm_submit():
     success_count = 0
     failures = []
     now_iso = _sm_now_iso()
-    operation_id = str(uuid.uuid4())
+    operation_id = ('sm-' if app.config.get('MULTI_ACCOUNT_ENABLED') else '') + str(uuid.uuid4())
 
     def _sm_parse_bool(v):
         if v is None:
@@ -23659,6 +23897,8 @@ def sm_submit():
                     'update_time': now_iso
                 }
                 qt = str(other_info.get('question_type') or '').strip()
+                if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                    payload['kb_scope'] = 'formal'
                 if qt:
                     payload['question_type'] = qt
                 bm = _sm_parse_bool(other_info.get('if_bm25'))
@@ -23715,17 +23955,21 @@ def sm_submit():
                     # 转换数组字段为 JSON 字符串
                     _convert_array_fields_to_json(mod_rec)
                     _require_kb_write_response(client.insert('knowledge_base_v1', payload), '智能映射新增知识')
-                    resp = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', mod_rec)
-                    if not resp or getattr(resp, 'status_code', 500) >= 400:
-                        raise ValueError((getattr(resp, 'text', '') or '').strip() or '写入修改记录失败')
+                    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                        _write_kb_revision_logs(client, [mod_rec])
+                    else:
+                        resp = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', mod_rec)
+                        if not resp or getattr(resp, 'status_code', 500) >= 400:
+                            raise ValueError((getattr(resp, 'text', '') or '').strip() or '写入修改记录失败')
             else:
                 before_row = None
                 before_resp = client.select(
                     table,
                     page=1,
                     page_size=1,
-                    filters={'question_wiki_id': f"eq.{kb_id}"},
-                    columns='question_wiki_id,question,answer,product_name,question_type,answer_type,if_bm25,similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,link_type,link_url,update_time,content_version,review_status'
+                    filters={'question_wiki_id': f"eq.{kb_id}", **({'kb_scope': 'eq.formal'} if app.config.get('MULTI_ACCOUNT_ENABLED') else {})},
+                    columns='question_wiki_id,question,answer,product_name,question_type,answer_type,if_bm25,similar_questions,error_list,keyword_list,image_urls,video_urls,file_urls,link_type,link_url,update_time,content_version,review_status',
+                    **({'use_formal': False} if app.config.get('MULTI_ACCOUNT_ENABLED') else {})
                 )
                 if before_resp.status_code in (200, 206):
                     rows = before_resp.json() or []
@@ -23733,6 +23977,12 @@ def sm_submit():
                         before_row = rows[0]
                 if not before_row:
                     raise ValueError('匹配对象不存在或不可用')
+                if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                    expected = match.get('content_version')
+                    if type(expected) is not int or expected != int(before_row.get('content_version') or 1):
+                        raise ValueError('知识内容版本已变化或缓存中缺少版本，请重新上传并比对。')
+                    if before_row.get('review_status') == 'deleting':
+                        raise ValueError('匹配知识正在删除，请选择其他对象。')
 
                 old_products = set(_split_product_names(before_row.get('product_name')))
                 merged = sorted(list(old_products.union(set(models_norm))))
@@ -23745,6 +23995,7 @@ def sm_submit():
                 if not target_q or not target_a:
                     raise ValueError('问题/答案不能为空')
                 payload = {
+                    **({'kb_scope': 'formal'} if app.config.get('MULTI_ACCOUNT_ENABLED') else {}),
                     'question': target_q,
                     'answer': target_a,
                     'product_name': ", ".join(merged),
@@ -23819,14 +24070,18 @@ def sm_submit():
                     update_response = _require_kb_write_response(client.update(
                         'knowledge_base_v1', payload,
                         {'question_wiki_id': f'eq.{kb_id}',
-                         'content_version': f"eq.{payload['content_version'] - 1}"},
+                         'content_version': f"eq.{payload['content_version'] - 1}",
+                         **({'kb_scope': 'eq.formal'} if app.config.get('MULTI_ACCOUNT_ENABLED') else {})},
                         returning=True,
                     ), '智能映射修改知识')
                     if len(update_response.json() or []) != 1:
                         raise ValueError('知识内容已被其他操作修改，请重新加载后再提交智能映射。')
-                    resp = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', mod_rec)
-                    if not resp or getattr(resp, 'status_code', 500) >= 400:
-                        raise ValueError((getattr(resp, 'text', '') or '').strip() or '写入修改记录失败')
+                    if app.config.get('MULTI_ACCOUNT_ENABLED'):
+                        _write_kb_revision_logs(client, [mod_rec])
+                    else:
+                        resp = _supabase_insert_drop_unknown_columns(client, 'knowledge_base_modifications', mod_rec)
+                        if not resp or getattr(resp, 'status_code', 500) >= 400:
+                            raise ValueError((getattr(resp, 'text', '') or '').strip() or '写入修改记录失败')
 
             client.commit_deferred_transaction()
             item_transaction_started = False
@@ -23865,6 +24120,9 @@ def sm_archive_operation():
 
     try:
         normalized, raw_ids = _collect_archive_candidates(client, operation_id=operation_id)
+        if app.config.get('MULTI_ACCOUNT_ENABLED') and g.account_profile['role'] != 'owner':
+            if any(it.get('modifier') != current_user.username for it in normalized):
+                return jsonify(success=False, message='只能归档本人提交的映射批次'), 403
 
         if not normalized:
             return jsonify({'success': False, 'message': '没有可归档的记录'}), 400
@@ -26327,43 +26585,6 @@ def get_matrix_submit_log_details(operation_id):
     except Exception as e:
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(e)}), 500
-
-@app.route('/api/matrix/add_column', methods=['POST'])
-@login_required
-def add_matrix_column():
-    data = request.json
-    product_name = data.get('product_name')
-    if not product_name:
-        return jsonify({'success': False, 'message': 'Missing product name'}), 400
-
-    _maybe_pull_matrix_and_logs_from_supabase(force=False)
-        
-    if MatrixColumn.query.filter_by(product_name=product_name).first():
-        return jsonify({'success': False, 'message': 'Product already exists'}), 400
-        
-    max_order = db.session.query(func.max(MatrixColumn.sort_order)).scalar() or 0
-    new_col = MatrixColumn(product_name=product_name, sort_order=max_order + 1)
-    db.session.add(new_col)
-    db.session.commit()
-
-    warnings = []
-    if is_supabase_matrix_enabled():
-        try:
-            so = int(new_col.sort_order or 0)
-            pn = str(product_name).strip()
-
-            c = get_supabase_client()
-            if c:
-                resp = c.upsert('matrix_column', [{'product_name': pn, 'sort_order': so}], on_conflict='product_name')
-                if resp is None or getattr(resp, 'status_code', 500) >= 400:
-                    warnings.append(f'远端矩阵列同步失败: {getattr(resp, "text", "") or "unknown error"}')
-        except Exception as e:
-            warnings.append(f'远端矩阵列同步异常: {str(e)}')
-    
-    out = {'success': True}
-    if warnings:
-        out['warnings'] = warnings
-    return jsonify(out)
 
 @app.route('/api/matrix/products', methods=['GET'])
 @login_required

@@ -8,6 +8,7 @@ const sections = [
     ['let modCurrentPage =', 'function kbRenderCompactText('],
     ['async function loadModifications(', 'function initModSortHeaders('],
     ['function updateModPagination(', 'function resetModificationsFilter('],
+    ['function resetModificationsFilter(', 'async function copyModRow('],
 ].map(([startMarker, endMarker]) => {
     const start = source.indexOf(startMarker);
     const end = source.indexOf(endMarker, start);
@@ -41,6 +42,7 @@ function setup() {
         window: {}, URLSearchParams,
         async api(url) {
             const params = new URLSearchParams(url.split('?')[1]);
+            context.lastQuery = params;
             const page = Number(params.get('page'));
             const size = Number(params.get('pageSize'));
             return { success: true, data: data.slice((page - 1) * size, page * size), total: data.length };
@@ -84,6 +86,27 @@ test('duplicate filter paginates 21 records and keeps the last row marked as a d
     assert.match(elements.modPageInfo.innerText, /2 \/ 2.*18/);
     await context.changeModPage(-1);
     assert.match(elements.modPageInfo.innerText, /1 \/ 2.*18/);
+});
+
+test('modifications display the recorded username and share the modifier filter with exports', async () => {
+    const { elements, context, data } = setup();
+    elements.modDupOnlyToggle.checked = false;
+    data[0].modifier = '小李';
+    data[1].created_by = 'another-account';
+    await context.loadModifications();
+    const rows = elements.modTableBody.children;
+    assert.equal(rows[0].children.length, 21);
+    assert.equal(rows[0].children[3].textContent, '小李');
+    assert.equal(rows[1].children[3].textContent, '未记录');
+    for (const id of ['modSearchId', 'modSearchProduct', 'modSearchQuestion', 'modSearchAnswer', 'modSearchModifier']) {
+        elements[id] = { value: '' };
+    }
+    elements.modSearchModifier.value = ' 小李 ';
+    await context.loadModifications();
+    assert.equal(context.lastQuery.get('modifier'), '小李');
+    assert.equal(context._buildModFilterParams().modifier, '小李');
+    context.resetModificationsFilter();
+    assert.equal(context.lastQuery.get('modifier'), '');
 });
 
 test('regular results still use server pagination', async () => {
