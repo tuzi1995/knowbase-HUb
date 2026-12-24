@@ -111,3 +111,11 @@ qa_cache/
 
 # Local production descriptor pointer
 KnowledgeBaseTool_Local/.kmatrix-production-path
+
+# ONE-KM-004 local audit records and screenshots. Keep existing tracked files intact.
+/deliverables/
+/browser-screenshots/
+/outputs/
+*.miora
+/KnowledgeBaseTool_Local/DevTools/reports/
+/KnowledgeBaseTool_Local/DevTools/similar_question_audit.csv
