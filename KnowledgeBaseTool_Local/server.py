@@ -634,6 +634,8 @@ def _resolve_product_manual_path():
     candidates.extend([
         os.path.join(_BASE_DIR, '产品说明书.md'),
         os.path.join(_BASE_DIR, 'product_manual.md'),
+        os.path.join(_CODE_DIR, 'bundled_product_manual.md'),
+        os.path.join(_CODE_DIR, '产品说明书.md'),
     ])
     for path in candidates:
         if path and os.path.exists(path):

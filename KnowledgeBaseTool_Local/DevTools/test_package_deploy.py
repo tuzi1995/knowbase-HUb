@@ -24,6 +24,8 @@ def test_package_contains_required_runtime_and_no_local_state(tmp_path):
         assert set(package_deploy.RUNTIME_FILES) <= names
         assert {"link_viewer/" + name for name in package_deploy.FRONTEND_FILES} <= names
         assert "requirements.txt" in names
+        assert "产品说明书.md" not in names and "product_manual.md" not in names
+        assert archive.read("bundled_product_manual.md") == (ROOT / "KnowledgeBaseTool_Local" / "产品说明书.md").read_bytes()
         assert "link_viewer/scroll-performance.css" in names
         assert "link_viewer/platform_intro.css" in names
         assert not names.intersection(package_deploy.EXCLUDED_RUNTIME_FILES)
@@ -62,5 +64,6 @@ def test_unlisted_page_asset_blocks_release(monkeypatch):
 def test_cloud_rollback_backup_covers_packaged_runtime_modules():
     launcher = (ROOT / "KnowledgeBaseTool_Local" / "mac脚本" / "发布8085至云端.command").read_text(encoding="utf-8")
     backup_loop = launcher.split("runtime_items=()", 1)[1].split("done", 1)[0]
+    assert "bundled_product_manual.md" in backup_loop.split()
     for name in package_deploy.RUNTIME_FILES:
         assert name in backup_loop.split(), f"rollback backup omits {name}"

@@ -51,10 +51,11 @@ RELEASE_SCRIPT_FILES = (
     "🗄️ 数据库/SQL脚本/20260911_preserve_kb_products_on_matrix_submit.sql",
 )
 
-# Only immutable dependency input is packaged here. Business state stays on
+# Bundle the manual separately so extraction preserves instance overrides. Business state stays on
 # each instance and must never be overwritten by a code-only release.
 EXTERNAL_RUNTIME_FILES = (
     ("⚙️ 配置文件/requirements.txt", "requirements.txt"),
+    ("KnowledgeBaseTool_Local/产品说明书.md", "bundled_product_manual.md"),
 )
 
 # Credentials and mutable runtime state are deliberately not packaged.  The
@@ -94,6 +95,9 @@ def validate_runtime_inputs(workspace_root):
     if missing:
         raise FileNotFoundError("缺少发布所需文件: " + ", ".join(missing))
 
+    manual = project_root / "产品说明书.md"
+    if not manual.is_file() or manual.resolve() != manual.absolute() or not manual.read_text(encoding="utf-8").strip():
+        raise ValueError("产品说明书必须是代码目录内的非空 UTF-8 文件")
     modules = {Path(name).stem for name in RUNTIME_FILES}
     for name in (*RUNTIME_FILES, *RELEASE_SCRIPT_FILES):
         if not name.endswith(".py"):

@@ -243,7 +243,7 @@ runtime_items=()
 for path in \
   production_runtime.py production_server.py server.py account_routes.py account_policy.py account_store.py matrix_versioning.py multi_account_readiness.py interprocess_lock.py \
   scoring_logic.py llm_score_evaluator.py matrix_submit_validation.py \
-  parameter_check.py knowledge_graph.py kb_v1_sync.py requirements.txt \
+  parameter_check.py knowledge_graph.py kb_v1_sync.py requirements.txt bundled_product_manual.md \
   clone_difference_rules.py prompt_runtime.py runtime_safety.py \
   new_product_release.py product_categories.py business_config.py \
   comparison_matrix.py comparison_matrix_migration.py \
