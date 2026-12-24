@@ -25,7 +25,7 @@ class Element {
     remove() { this.removed = true; }
 }
 
-function setup() {
+function setup({ randomUUIDAvailable = true } = {}) {
     const state = { rows: [
         { question_wiki_id: 'ICWIKI001', question: '售后政策？', answer: '原答案', product_name: 'Z1', content_version: 1 },
         { question_wiki_id: 'ICWIKI002', question: '保修政策？', answer: '第二条答案', product_name: 'Z1 Pro', content_version: 1 },
@@ -33,6 +33,8 @@ function setup() {
     selectedDraftDeletes: null, mergeDraft: null, aiMerge: { status: 'idle' } };
     const calls = [];
     let overlay;
+    const deterministicMath = Object.create(Math);
+    deterministicMath.random = () => 0.5;
     const context = vm.createContext({
         kbCompareState: state, console,
         document: { createElement: () => new Element(), body: { appendChild: el => { overlay = el; } }, getElementById: () => null },
@@ -46,7 +48,9 @@ function setup() {
         showToast() {}, getKbActionChangeSource: () => '知识对比',
         showDangerConfirmModal: async () => true,
         clearKBCache() {}, postKbActionEmbedMessage() {},
-        crypto: { randomUUID: () => 'test' },
+        window: { crypto: randomUUIDAvailable ? { randomUUID: () => 'test' } : {} },
+        crypto: randomUUIDAvailable ? { randomUUID: () => 'test' } : {},
+        Math: deterministicMath,
     });
     vm.runInContext([
         slice('function createKBCompareAIState(', 'let kbCompareState ='),
@@ -57,11 +61,25 @@ function setup() {
         slice('function ensureKBCompareDraftSelection(', 'function renderKBCompareMergeDraft('),
         slice('async function generateKBCompareMergeDraft(', 'function applyKBCompareDraftDigestToEditor('),
         slice('function buildKBCompareSubmitPayload(', 'async function refreshKBCompareLatest('),
+        slice('function matrixRandomId() {', 'function matrixChangeKey('),
     ].join('\n'), context);
     context.renderKBCompareResults = () => {};
     context.fetchKBCompareRows = async () => state.rows;
     return { context, state, calls, dialog: () => overlay };
 }
+
+test('submits the comparison when crypto.randomUUID is unavailable', async () => {
+    const { context, state, calls } = setup({ randomUUIDAvailable: false });
+    state.mergeDraft = context.buildKBCompareMergeDraft();
+    context.resetKBCompareDraftSelection(state.mergeDraft);
+
+    await context.submitKBCompareMergeDraft();
+
+    const commit = calls.find(call => call.url === '/kb/compare/commit');
+    assert.ok(commit, `comparison should reach the save request: ${state.submitResult?.message || 'no result'}`);
+    assert.match(commit.payload.operation_id, /^kb-compare-.+$/);
+    assert.equal(state.submitResult.success, true);
+});
 
 test('missing-model result offers one-click addition and submits it with the existing AI draft', async () => {
     const { context, state, calls, dialog } = setup();

@@ -12332,6 +12332,11 @@ function normalizeProductsListText(value) {
     return parts.join(',');
 }
 
+function getNormalizedProductNames(value) {
+    const items = Array.isArray(value) ? value : String(value ?? '').split(/[,\n，]+/);
+    return items.map(normalizeMatrixProductName).filter(Boolean);
+}
+
 function _normalizeModScalar(v) {
     if (v === null || v === undefined) return '';
     const s = String(v).trim();
@@ -12372,7 +12377,7 @@ function _normalizeModListLike(v, options = {}) {
 function _normalizeModFieldValue(field, value) {
     const f = String(field || '').trim();
     if (!f) return _normalizeModScalar(value);
-    if (f === 'products') return normalizeProductsListText(value);
+    if (f === 'products') return getNormalizedProductNames(value).sort().join(',');
     if (f === 'image_urls' || f === 'video_urls' || f === 'file_urls') return _normalizeModListLike(value, { isUrlList: true });
     if (f === 'link_url') return _normalizeModListLike(value, { isUrlList: true });
     if (f === 'keyword_list' || f === 'error_list' || f === 'similar_questions') return _normalizeModListLike(value, { isUrlList: false });
@@ -12392,7 +12397,9 @@ function isModFieldChanged(item, field) {
     if (field === 'products') {
         const bv = _hasOwn(beforeObj, 'products') ? beforeObj.products : (_hasOwn(beforeObj, 'product_name') ? beforeObj.product_name : '');
         const av = _hasOwn(afterObj, 'products') ? afterObj.products : (_hasOwn(afterObj, 'product_name') ? afterObj.product_name : '');
-        return normalizeProductsListText(bv) !== normalizeProductsListText(av);
+        const beforeNames = Array.from(new Set(getNormalizedProductNames(bv))).sort();
+        const afterNames = Array.from(new Set(getNormalizedProductNames(av))).sort();
+        return beforeNames.length !== afterNames.length || beforeNames.some((name, index) => name !== afterNames[index]);
     }
 
     // 其他字段：后端可能“宣称 changed”，但前端再做一次 before/after 归一化比对，避免误报
@@ -12428,98 +12435,70 @@ function getModLatestUrlsList(item) {
 
 function _tokenizeForDiff(text) {
     const s = String(text ?? '');
-    return s.match(/(\s+|[^\s]+)/g) || [];
-}
-
-function _myersDiff(a, b) {
-    const n = a.length;
-    const m = b.length;
-    const max = n + m;
-    const offset = max;
-    let v = new Array(2 * max + 1).fill(0);
-    const trace = [];
-
-    for (let d = 0; d <= max; d++) {
-        trace.push(v.slice());
-        for (let k = -d; k <= d; k += 2) {
-            const kIdx = k + offset;
-            let x;
-            if (k === -d || (k !== d && v[kIdx - 1] < v[kIdx + 1])) {
-                x = v[kIdx + 1];
-            } else {
-                x = v[kIdx - 1] + 1;
-            }
-            let y = x - k;
-            while (x < n && y < m && a[x] === b[y]) {
-                x++;
-                y++;
-            }
-            v[kIdx] = x;
-            if (x >= n && y >= m) {
-                trace.push(v.slice());
-                return { trace, a, b };
-            }
-        }
-    }
-    trace.push(v.slice());
-    return { trace, a, b };
+    return s.match(/(\s+|[\u2E80-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]|[^\s\u2E80-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]+)/gu) || [];
 }
 
 function _buildDiffOps(aTokens, bTokens) {
-    const { trace, a, b } = _myersDiff(aTokens, bTokens);
-    const n = a.length;
-    const m = b.length;
-    const max = n + m;
-    const offset = max;
-    let x = n;
-    let y = m;
+    const a = Array.isArray(aTokens) ? aTokens : [];
+    const b = Array.isArray(bTokens) ? bTokens : [];
     const ops = [];
+    let prefixLength = 0;
+    while (prefixLength < a.length && prefixLength < b.length && a[prefixLength] === b[prefixLength]) {
+        ops.push({ type: 'equal', value: a[prefixLength] });
+        prefixLength++;
+    }
 
-    for (let d = trace.length - 1; d > 0; d--) {
-        const v = trace[d - 1];
-        const k = x - y;
-        const kIdx = k + offset;
-        let prevK;
-        if (k === - (d - 1) || (k !== (d - 1) && v[kIdx - 1] < v[kIdx + 1])) {
-            prevK = k + 1;
-        } else {
-            prevK = k - 1;
+    let suffixLength = 0;
+    while (suffixLength < a.length - prefixLength && suffixLength < b.length - prefixLength
+        && a[a.length - suffixLength - 1] === b[b.length - suffixLength - 1]) {
+        suffixLength++;
+    }
+
+    const aEnd = a.length - suffixLength;
+    const bEnd = b.length - suffixLength;
+    const aMiddleLength = aEnd - prefixLength;
+    const bMiddleLength = bEnd - prefixLength;
+    const stride = bMiddleLength + 1;
+    const cellCount = (aMiddleLength + 1) * stride;
+    const maxCells = 4_000_000;
+
+    if (cellCount > maxCells) {
+        for (let i = prefixLength; i < aEnd; i++) ops.push({ type: 'delete', value: a[i] });
+        for (let j = prefixLength; j < bEnd; j++) ops.push({ type: 'insert', value: b[j] });
+    } else {
+        const lcs = new Uint32Array(cellCount);
+        for (let i = aMiddleLength - 1; i >= 0; i--) {
+            const row = i * stride;
+            const nextRow = row + stride;
+            for (let j = bMiddleLength - 1; j >= 0; j--) {
+                lcs[row + j] = a[prefixLength + i] === b[prefixLength + j]
+                    ? lcs[nextRow + j + 1] + 1
+                    : Math.max(lcs[nextRow + j], lcs[row + j + 1]);
+            }
         }
-        const prevX = v[prevK + offset];
-        const prevY = prevX - prevK;
 
-        while (x > prevX && y > prevY) {
-            ops.push({ type: 'equal', value: a[x - 1] });
-            x--;
-            y--;
+        let i = 0;
+        let j = 0;
+        while (i < aMiddleLength && j < bMiddleLength) {
+            if (a[prefixLength + i] === b[prefixLength + j]) {
+                ops.push({ type: 'equal', value: a[prefixLength + i] });
+                i++;
+                j++;
+            } else if (lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1]) {
+                ops.push({ type: 'delete', value: a[prefixLength + i] });
+                i++;
+            } else {
+                ops.push({ type: 'insert', value: b[prefixLength + j] });
+                j++;
+            }
         }
-
-        if (d === 0) break;
-
-        if (x === prevX) {
-            ops.push({ type: 'insert', value: b[y - 1] });
-            y--;
-        } else {
-            ops.push({ type: 'delete', value: a[x - 1] });
-            x--;
-        }
+        while (i < aMiddleLength) ops.push({ type: 'delete', value: a[prefixLength + i++] });
+        while (j < bMiddleLength) ops.push({ type: 'insert', value: b[prefixLength + j++] });
     }
 
-    while (x > 0 && y > 0) {
-        ops.push({ type: 'equal', value: a[x - 1] });
-        x--;
-        y--;
+    for (let i = suffixLength; i > 0; i--) {
+        ops.push({ type: 'equal', value: a[a.length - i] });
     }
-    while (x > 0) {
-        ops.push({ type: 'delete', value: a[x - 1] });
-        x--;
-    }
-    while (y > 0) {
-        ops.push({ type: 'insert', value: b[y - 1] });
-        y--;
-    }
-
-    ops.reverse();
     return ops;
 }
 
@@ -12576,6 +12555,36 @@ function _renderDiff(beforeText, afterText) {
     }
 
     return { beforeHtml, afterHtml };
+}
+
+function _renderProductDiff(beforeValue, afterValue) {
+    const beforeModels = getNormalizedProductNames(beforeValue);
+    const afterModels = getNormalizedProductNames(afterValue);
+    const countModels = models => models.reduce((counts, model) => {
+        counts.set(model, (counts.get(model) || 0) + 1);
+        return counts;
+    }, new Map());
+    const beforeCounts = countModels(beforeModels);
+    const afterCounts = countModels(afterModels);
+    const beforeSeen = new Map();
+    const afterSeen = new Map();
+    const renderModel = (model, changed, changeClass) => {
+        const escaped = _escapeHtml(model);
+        return changed ? '<span class="' + changeClass + '">' + escaped + '</span>' : escaped;
+    };
+
+    return {
+        beforeHtml: beforeModels.map(model => {
+            const occurrence = (beforeSeen.get(model) || 0) + 1;
+            beforeSeen.set(model, occurrence);
+            return renderModel(model, occurrence > (afterCounts.get(model) || 0), 'diff-del');
+        }).join(','),
+        afterHtml: afterModels.map(model => {
+            const occurrence = (afterSeen.get(model) || 0) + 1;
+            afterSeen.set(model, occurrence);
+            return renderModel(model, occurrence > (beforeCounts.get(model) || 0), 'diff-add');
+        }).join(','),
+    };
 }
 
 function startModAutoRefresh() {
@@ -13048,6 +13057,7 @@ function _formatDetailsKV(obj, changedFields, diffMap, side, associationChange =
         const v = obj && _hasOwn(obj, k) ? obj[k] : null;
         if (Array.isArray(changedFields) && changedFields.includes(k)) {
             val.classList.add('mod-value-changed');
+            row.classList.add('mod-details-row-changed');
         }
         if (diffMap && diffMap[k] && typeof diffMap[k][side] === 'string') {
             const diffHtml = diffMap[k][side];
@@ -13115,12 +13125,25 @@ function parseModDetailsObject(value) {
     }
 }
 
-function getModDetailsModelLabel(item = {}) {
-    const meta = parseModDetailsObject(item.change_meta);
-    const after = parseModDetailsObject(item.after || meta.after);
-    return String(item.model_id || item.target_model || item.products
-        || meta.model_id || meta.target_model
-        || after.product_name || after.products || '').trim() || '-';
+function formatModDetailsMeta(item) {
+    const wikiId = item.question_wiki_id || item.kb_id || '-';
+    const type = String(item.change_type || item.opera || item.operation || item.modification_type || 'edit').trim().toLowerCase();
+    const operation = ['create', '增加', '新增'].includes(type) ? '新增'
+        : ['delete', '删除'].includes(type) ? '删除' : '修改';
+    const source = item.source_module || item.source || '-';
+    const modifier = String(item.modifier || '').trim() || '未记录';
+    const timeText = item.modification_time ? new Date(item.modification_time).toLocaleString() : '-';
+    const opClass = operation === '新增' ? 'mod-op-badge-create'
+        : operation === '删除' ? 'mod-op-badge-delete' : 'mod-op-badge-edit';
+    const chip = (label, value) =>
+        `<span class="mod-meta-chip"><span class="mod-meta-label">${escapeHtml(label)}</span><span class="mod-meta-value">${escapeHtml(String(value))}</span></span>`;
+    return [
+        chip('问题编号', wikiId),
+        `<span class="mod-meta-chip"><span class="mod-meta-label">操作</span><span class="mod-op-badge ${opClass}">${escapeHtml(operation)}</span></span>`,
+        chip('来源', source),
+        chip('操作人', modifier),
+        chip('修改时间', timeText)
+    ].join('');
 }
 
 function getModAssociationSummary(item = {}) {
@@ -13151,13 +13174,8 @@ function _openModDetailsByItem(item) {
     const metaEl = document.getElementById('modDetailsMeta');
     const changedEl = document.getElementById('modDetailsChanged');
 
-    const wikiId = item.question_wiki_id || item.kb_id || '-';
-    const source = item.source_module || item.source || '-';
-    const modelId = getModDetailsModelLabel(item);
     const associationSummary = getModAssociationSummary(item);
-    const timeText = item.modification_time ? new Date(item.modification_time).toLocaleString() : '-';
-    const modelLabel = associationSummary ? '本次关联型号' : '型号';
-    metaEl.textContent = `问题编号: ${wikiId} ｜ ${modelLabel}: ${modelId} ｜ 来源: ${source} ｜ 操作人: ${String(item.modifier || '').trim() || '未记录'} ｜ 修改时间: ${timeText}`;
+    metaEl.innerHTML = formatModDetailsMeta(item);
 
     const rawChangedFields = item.changed_fields || item.changedFields || [];
     const beforeObj = item.before || {};
@@ -13211,10 +13229,18 @@ function _openModDetailsByItem(item) {
             link_url: '跳转链接（url/key）'
         };
         const changedText = associationSummary || changedFields.map(k => labelMap[k] || k).join(', ');
-        changedEl.innerHTML = `<span style="color:#666;">${associationSummary ? '变更内容：' : '变更字段：'}</span><span class="mod-value-changed">${escapeHtml(changedText)}</span>`;
+        const changedTags = changedText.split(/[,,、]/).map(t => t.trim()).filter(Boolean)
+            .map(t => `<span class="mod-changed-tag">${escapeHtml(t)}</span>`).join('');
+        changedEl.innerHTML = `<span class="mod-changed-icon"><i class="fas fa-pen"></i></span><span class="mod-changed-label">${associationSummary ? '变更内容' : '变更字段'}</span><span class="mod-changed-tags">${changedTags}</span>`;
     } else {
-        changedEl.innerHTML = `<span style="color:#666;">变更字段：</span>-`;
+        changedEl.innerHTML = `<span class="mod-changed-icon mod-changed-icon-none"><i class="fas fa-minus"></i></span><span class="mod-changed-label">变更字段</span><span class="mod-changed-empty">无字段差异</span>`;
     }
+
+    const beforeCountEl = document.getElementById('modDetailsBeforeCount');
+    const afterCountEl = document.getElementById('modDetailsAfterCount');
+    const countText = changedFields.length > 0 ? `${changedFields.length} 处变更` : '无变更';
+    if (beforeCountEl) beforeCountEl.textContent = countText;
+    if (afterCountEl) afterCountEl.textContent = countText;
 
     const diffMap = {};
     ['question', 'answer', 'products'].forEach(k => {
@@ -13223,7 +13249,7 @@ function _openModDetailsByItem(item) {
         const av = afterObj && _hasOwn(afterObj, k) ? afterObj[k] : '';
         const bText = (k === 'products') ? normalizeProductsListText(bv) : (typeof bv === 'string' ? bv : String(bv ?? ''));
         const aText = (k === 'products') ? normalizeProductsListText(av) : (typeof av === 'string' ? av : String(av ?? ''));
-        const r = _renderDiff(bText, aText);
+        const r = k === 'products' ? _renderProductDiff(bv, av) : _renderDiff(bText, aText);
         diffMap[k] = { before: r.beforeHtml, after: r.afterHtml };
     });
 
@@ -17482,7 +17508,7 @@ async function submitKBCompareMergeDraft() {
             : 1;
         savePayload.expected_versions = Object.fromEntries(expectedVersions);
         savePayload.delete_ids = selectedDeleteIds;
-        savePayload.operation_id = `kb-compare-${crypto.randomUUID()}`;
+        savePayload.operation_id = `kb-compare-${matrixRandomId()}`;
         const saveRes = await api('/kb/compare/commit', 'POST', savePayload);
         if (!saveRes || !saveRes.success) {
             const error = new Error(saveRes?.message || saveRes?.error || '合并保存失败');

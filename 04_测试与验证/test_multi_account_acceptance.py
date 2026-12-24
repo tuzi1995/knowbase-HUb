@@ -333,7 +333,10 @@ def test_two_browser_sessions_conflict_and_revocation(pg):
                 admin.locator('#modSearchModifier').press('Enter')
             admin.locator('#modTableBody td:nth-child(4)').get_by_text('admin', exact=True).wait_for()
             admin.locator('#modTableBody button[title="查看详情"]').first.click()
-            admin.locator('#modDetailsMeta').filter(has_text='操作人: admin').wait_for()
+            modifier = admin.locator('#modDetailsMeta .mod-meta-chip').filter(
+                has=admin.get_by_text('操作人', exact=True)
+            )
+            modifier.get_by_text('admin', exact=True).wait_for()
             admin.locator('#modDetailsModal .close-modal-btn').click()
             admin.get_by_role('button', name='账号管理', exact=True).click()
             with admin.expect_response(lambda response: response.request.method == 'DELETE' and '/api/accounts/' in response.url) as removed:

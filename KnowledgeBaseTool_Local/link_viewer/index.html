@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="design-system.css?v=3">
   
   <!-- 原有样式 -->
-  <link rel="stylesheet" href="styles.css?v=69">
+  <link rel="stylesheet" href="styles.css?v=70">
   <link rel="stylesheet" href="extra_styles.css?v=130">
   <link rel="stylesheet" href="clone-review-polish.css?v=3">
   <!-- 滚动性能优化 -->
@@ -4641,22 +4641,28 @@ G10 系列: G10S, G10S Pro"></textarea>
     <div id="toast-container" class="toast-container"></div>
 
     <div id="modDetailsModal" class="modal" style="z-index: 2200;">
-        <div class="modal-content" style="width: 1000px; max-width: 96vw;">
+        <div class="modal-content mod-details-modal-content">
             <div class="modal-header">
-                <h3>修改详情（前 / 后对比）</h3>
+                <h3><i class="fas fa-code-compare" style="margin-right:8px;color:#5b6cff;"></i>修改详情（前 / 后对比）</h3>
                 <button class="close-modal-btn" onclick="closeModDetailsModal()">&times;</button>
             </div>
-            <div class="modal-body" style="padding: 16px;">
-                <div id="modDetailsMeta" style="margin-bottom: 12px; color: #666;"></div>
-                <div id="modDetailsChanged" style="margin-bottom: 12px;"></div>
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
-                    <div>
-                        <div style="font-weight: 600; margin-bottom: 8px;">修改前</div>
-                        <div id="modDetailsBefore"></div>
+            <div class="modal-body mod-details-body">
+                <div id="modDetailsMeta" class="mod-details-meta"></div>
+                <div id="modDetailsChanged" class="mod-details-changed"></div>
+                <div class="mod-details-grid">
+                    <div class="mod-details-panel mod-details-panel-before">
+                        <div class="mod-details-panel-header">
+                            <span class="mod-details-panel-title"><i class="fas fa-clock-rotate-left"></i>修改前</span>
+                            <span id="modDetailsBeforeCount" class="mod-details-panel-count"></span>
+                        </div>
+                        <div id="modDetailsBefore" class="mod-details-panel-body"></div>
                     </div>
-                    <div>
-                        <div style="font-weight: 600; margin-bottom: 8px;">修改后</div>
-                        <div id="modDetailsAfter"></div>
+                    <div class="mod-details-panel mod-details-panel-after">
+                        <div class="mod-details-panel-header">
+                            <span class="mod-details-panel-title"><i class="fas fa-file-pen"></i>修改后</span>
+                            <span id="modDetailsAfterCount" class="mod-details-panel-count"></span>
+                        </div>
+                        <div id="modDetailsAfter" class="mod-details-panel-body"></div>
                     </div>
                 </div>
             </div>
@@ -4744,7 +4750,7 @@ G10 系列: G10S, G10S Pro"></textarea>
     </div>
 
     <script src="comparison_matrix.js?v=10"></script>
-<script src="app_v8.js?v=2026122107"></script>
+<script src="app_v8.js?v=2026122404"></script>
 
   <!-- Outside the scrolling filter row so the dropdown is never clipped. -->
   <div id="kbTagFilterDropdown" class="kb-tag-filter-dropdown" role="dialog" aria-labelledby="kbTagFilterTitle" hidden>

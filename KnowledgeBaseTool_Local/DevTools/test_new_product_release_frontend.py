@@ -88,11 +88,10 @@ class NewProductReleaseFrontendTests(unittest.TestCase):
         self.assertIn("item.status === 'pending_release'", script)
         self.assertNotIn("if (pendingModels.length && !pendingChain.length)", script)
 
-    def test_formal_modification_details_show_the_release_model(self):
+    def test_formal_modification_details_keep_models_in_comparison(self):
         script = APP_JS.read_text(encoding="utf-8")
-        self.assertIn("function getModDetailsModelLabel(item = {})", script)
-        self.assertIn("meta.model_id || meta.target_model", script)
-        self.assertIn("${modelLabel}: ${modelId}", script)
+        self.assertIn("metaEl.innerHTML = formatModDetailsMeta(item)", script)
+        self.assertIn("products: associationChange ? '关联型号' : '机型'", script)
 
     def test_new_kb_submission_marks_create_mode_without_baseline_snapshot(self):
         script = APP_JS.read_text(encoding="utf-8")
