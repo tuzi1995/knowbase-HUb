@@ -104,7 +104,21 @@ def validate_production_environment(code_dir):
     raw_root = str(os.environ.get('KMATRIX_DATA_ROOT') or '').strip()
     if not raw_root or not Path(raw_root).is_absolute():
         raise RuntimeError('KMATRIX_DATA_ROOT must be an explicit absolute directory')
-    paths = {name: production_path(name, code_dir) for name in PATH_VARIABLES}
+    private_ai = os.environ.get('ONE_PRIVATE_AI_KB_SERVER') == '1'
+    paths = {}
+    for name in PATH_VARIABLES:
+        if name == 'KMATRIX_AI_CONFIG_PATH' and private_ai:
+            raw = str(os.environ.get(name) or '').strip()
+            value = Path(raw).expanduser()
+            repository = Path(code_dir).resolve().parent
+            if (not raw or not value.is_absolute() or value.resolve() != value
+                    or value.is_symlink() or not value.is_file()
+                    or value.stat().st_nlink != 1 or value.is_relative_to(repository)
+                    or any(os.path.lexists(parent / '.git') for parent in value.parents)):
+                raise RuntimeError('Private K-Matrix AI configuration must be an independent JSON file outside the repository')
+            paths[name] = value
+        else:
+            paths[name] = production_path(name, code_dir)
     for name in ('KMATRIX_BASE_DIR', 'KMATRIX_INSTANCE_DIR', 'KMATRIX_CONFIG_DIR',
                  'KMATRIX_BUSINESS_CONFIG_DIR', 'KMATRIX_PROMPT_DIR'):
         if not paths[name].is_dir():
@@ -113,6 +127,10 @@ def validate_production_environment(code_dir):
         try:
             value = json.loads(paths[name].read_text(encoding='utf-8-sig'))
             if not isinstance(value, dict):
+                raise ValueError()
+            if name == 'KMATRIX_AI_CONFIG_PATH' and private_ai and any(
+                    not isinstance(value.get(key), str) or not value[key].strip()
+                    for key in ('base_url', 'api_key', 'model')):
                 raise ValueError()
         except (OSError, ValueError):
             raise RuntimeError(f'{name} must be an existing JSON object') from None

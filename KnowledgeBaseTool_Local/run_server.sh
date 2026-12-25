@@ -26,7 +26,7 @@ export KMATRIX_STATIC_DIR="${KMATRIX_STATIC_DIR:-$SCRIPT_DIR/link_viewer}"
 # configuration alongside the server.
 export KMATRIX_CONFIG_DIR="${KMATRIX_CONFIG_DIR:-$SCRIPT_DIR/../⚙️ 配置文件}"
 # AI 配置由 ToolHub 管理，固定读取项目内的受管文件，避免旧环境变量覆盖。
-export KMATRIX_AI_CONFIG_PATH="$SCRIPT_DIR/ai_config.json"
+export KMATRIX_AI_CONFIG_PATH="${KMATRIX_AI_CONFIG_PATH:-$SCRIPT_DIR/ai_config.json}"
 
 if [[ -x "$SCRIPT_DIR/venv/bin/python" ]]; then
   CANDIDATES=("$SCRIPT_DIR/venv/bin/python")
